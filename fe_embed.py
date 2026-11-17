@@ -41,6 +41,11 @@ Library use:
     fe.export_legend("shot_0001.png", "shot_0001_legend.png")
     png = fe.export_bytes(png_bytes, hide=("note",))
 
+    # thumbnail: the image alone, reduced to fit (never enlarged);
+    # show=... draws annotations into it as the viewer would zoomed out
+    fe.thumbnail("shot_0001.png", "shot_0001_thumb.png", size=256)
+    png = fe.thumbnail_bytes(png_bytes, size="320x240", show="shapes")
+
 CLI use (same option syntax as flateyes itself):
 
     python3 fe_embed.py --box 120,80,420,300,red,0,2 \
@@ -50,9 +55,11 @@ CLI use (same option syntax as flateyes itself):
     python3 fe_embed.py --dump shot_0001.png
     python3 fe_embed.py --export 'out/{stem}_view.png' \
                         --export-legend 'out/{stem}_legend.png' shot_*.png
+    python3 fe_embed.py --thumbnail 'thumb/{stem}.png' --size 256 shot_*.png
 
 The export is pure standard library as well: a PNG codec (every color
-type, bit depth and interlace), the viewer's overlay painting ported
+type, bit depth and interlace), an area-averaging reduction for the
+thumbnails, the viewer's overlay painting ported
 from flateyes.py (stamp_annotation and friends, the ruler readout
 placement), and a TrueType/CFF rasterizer reading the system's font
 files (the faces fontconfig hands Pango; a built-in 6x13 bitmap face
@@ -1142,6 +1149,180 @@ def _png_encode(width, height, rgba, alpha, chunks=(), level=6):
     out.append(_png_chunk(b"IDAT", zlib.compress(b"".join(parts), level)))
     out.append(_png_chunk(b"IEND", b""))
     return b"".join(out)
+
+
+# -- thumbnails: area-averaged reduction ---------------------------------
+
+_LANE_MASKS = {}
+_UNPREMULTIPLY = {}
+
+
+def _fit_box(size):
+    """A thumbnail size as (max width, max height): N or "N" bounds the
+    longer side, "WxH" or (W, H) is a box to fit into."""
+    box = size
+    if isinstance(size, str):
+        parts = size.lower().replace("\u00d7", "x").split("x")
+        try:
+            box = tuple(int(part.strip()) for part in parts)
+        except ValueError:
+            raise ValueError("bad size %r (N or WxH)" % (size,))
+    elif isinstance(size, (int, float)) and not isinstance(size, bool):
+        box = (size,)
+    try:
+        box = tuple(int(v) for v in box)
+    except (TypeError, ValueError):
+        raise ValueError("bad size %r (N or WxH)" % (size,))
+    if len(box) == 1:
+        box = box * 2
+    if len(box) != 2 or min(box) < 1 or max(box) > 65535:
+        raise ValueError("bad size %r (N or WxH, 1-65535)" % (size,))
+    return box
+
+
+def _fit_size(width, height, box):
+    """width x height scaled down into box, proportions kept; an image
+    that already fits keeps its size (a thumbnail never enlarges)."""
+    max_w, max_h = box
+    if width <= max_w and height <= max_h:
+        return width, height
+    if width * max_h >= height * max_w:    # the width is what binds
+        return max_w, max(1, (2 * height * max_w + width) // (2 * width))
+    return max(1, (2 * width * max_h + height) // (2 * height)), max_h
+
+
+def _lane_masks(lanes):
+    """(0xFF, the rounding half) repeated in 32-bit lanes."""
+    masks = _LANE_MASKS.get(lanes)
+    if masks is None:
+        if len(_LANE_MASKS) > 16:
+            _LANE_MASKS.clear()
+        masks = _LANE_MASKS[lanes] = (
+            int.from_bytes(b"\xff\x00\x00\x00" * lanes, "little"),
+            int.from_bytes(b"\x00\x00\x80\x00" * lanes, "little"))
+    return masks
+
+
+def _squash_rows(data, stride, rows, new_rows):
+    """rows scanlines of stride bytes (4 per pixel) averaged down to
+    new_rows: every output row is the mean of the source rows it
+    covers, the two at its edges counting by the fraction covered.
+    No Python loop per pixel: a scanline is one big integer, each of
+    its 4 byte positions spread into 32-bit lanes, and the weights of
+    an output row sum to 2**24 - so the weighted sums cannot spill
+    into the next lane and the average is simply every lane's top
+    byte."""
+    mask, half = _lane_masks(stride // 4)
+    out = bytearray(stride * new_rows)
+    held, lanes = -1, None
+    for j in range(new_rows):
+        top, bottom = j * rows, (j + 1) * rows   # in 1/new_rows of a row
+        acc = [half, half, half, half]
+        covered = given = 0
+        for y in range(top // new_rows, (bottom - 1) // new_rows + 1):
+            if y != held:   # an edge row serves two output rows
+                n = int.from_bytes(data[y * stride:(y + 1) * stride],
+                                   "little")
+                held, lanes = y, (n & mask, (n >> 8) & mask,
+                                  (n >> 16) & mask, (n >> 24) & mask)
+            covered += (min((y + 1) * new_rows, bottom)
+                        - max(y * new_rows, top))
+            upto = (covered << 24) // rows
+            weight, given = upto - given, upto
+            for k in range(4):
+                acc[k] += lanes[k] * weight
+        start = j * stride
+        for k in range(4):
+            out[start + k:start + stride:4] = \
+                acc[k].to_bytes(stride, "little")[3::4]
+    return out
+
+
+def _transpose(data, width, height):
+    """RGBA rows -> the image flipped over its diagonal (height wide,
+    width tall), so _squash_rows can average the columns."""
+    out = bytearray(len(data))
+    stride, span = width * 4, height * 4
+    for y in range(height):
+        row = data[y * stride:(y + 1) * stride]
+        for k in range(4):
+            out[y * 4 + k::span] = row[k::4]
+    return out
+
+
+def _premultiply(rgba, width, height):
+    """A copy with every color scaled by its pixel's alpha (rounded to
+    8 bits): averaged that way a transparent pixel adds no color, so
+    the edge of a cut-out does not darken toward whatever lies hidden
+    under the transparency.  Per row as big integers again: the color
+    bytes in 16-bit fields, one shifted copy per alpha bit, masked to
+    the pixels that have the bit set."""
+    out = bytearray(rgba)
+    stride = width * 4
+    one = int.from_bytes((b"\x01" + bytes(7)) * width, "little")
+    low = one * 0x00FF00FF00FF
+    bias = one * 0x008000800080
+    wide = bytearray(width * 8)     # R, G, B in 16-bit fields per pixel
+    spread = bytearray(width * 8)   # the alpha, one per 64-bit lane
+    for y in range(height):
+        start = y * stride
+        row = rgba[start:start + stride]
+        alphas = row[3::4]
+        if alphas.count(255) == width:
+            continue
+        for k in range(3):
+            wide[2 * k::8] = row[k::4]
+        spread[0::8] = alphas
+        colors = int.from_bytes(wide, "little")
+        alpha = int.from_bytes(spread, "little")
+        product = 0
+        for bit in range(8):
+            product += (colors << bit) & (((alpha >> bit) & one)
+                                          * 0xFFFFFFFFFFFF)
+        # round(product / 255) per field: (t + (t >> 8)) >> 8, t = p + 128
+        product += bias
+        scaled = ((product + ((product >> 8) & low)) >> 8) & low
+        scaled = scaled.to_bytes(width * 8, "little")
+        for k in range(3):
+            out[start + k:start + stride:4] = scaled[2 * k::8]
+    return out
+
+
+def _unpremultiply(rgba):
+    """Undo _premultiply in place (on the small result)."""
+    alphas = bytes(rgba[3::4])
+    if alphas.count(255) == len(alphas):
+        return
+    for i, alpha in enumerate(alphas):
+        if alpha == 255:
+            continue
+        table = _UNPREMULTIPLY.get(alpha)
+        if table is None:
+            table = _UNPREMULTIPLY[alpha] = bytes(
+                min(255, (v * 255 + alpha // 2) // alpha) if alpha else 0
+                for v in range(256))
+        rgba[i * 4:i * 4 + 3] = rgba[i * 4:i * 4 + 3].translate(table)
+
+
+def _shrink(rgba, width, height, new_w, new_h, opaque=True):
+    """8-bit RGBA reduced to new_w x new_h (neither larger than the
+    source) by area averaging: every source pixel counts by the share
+    of it an output pixel covers, so thin lines and single-pixel dots
+    fade instead of flickering in and out as they would when sampled.
+    Rows first, then the columns of that already short image."""
+    if (new_w, new_h) == (width, height):
+        return rgba
+    if not opaque:
+        rgba = _premultiply(rgba, width, height)
+    if new_h != height:
+        rgba = _squash_rows(rgba, width * 4, height, new_h)
+    if new_w != width:
+        turned = _squash_rows(_transpose(rgba, width, new_h), new_h * 4,
+                              width, new_w)
+        rgba = _transpose(turned, new_h, new_w)
+    if not opaque:
+        _unpremultiply(rgba)
+    return rgba
 
 
 # ---------------------------------------------------------------------------
@@ -3086,10 +3267,62 @@ def _bg_rgba(value):
                          "none)" % (value, "/".join(n for n, _ in PALETTE)))
 
 
-def _render(blob, annos, ppu, unit, note, legend, s, bg, hide, fonts):
-    """The export canvas plus the source chunks worth keeping."""
-    width, height, rgba, alpha, keep = _png_decode(blob)
+_DECODED = [None, None]   # export_main: (the PNG in work, its decode)
+
+
+def _decode_once(blob):
+    """_png_decode, reusing the decode export_main parked for this
+    very blob, so a file's second output (--export + --thumbnail) does
+    not inflate and unfilter it again.  The pixels are copied:
+    rendering draws into them."""
+    if _DECODED[0] is blob:
+        width, height, rgba, alpha, keep = _DECODED[1]
+        return width, height, bytearray(rgba), alpha, list(keep)
+    return _png_decode(blob)
+
+
+def _zoomed(anno, zoom):
+    """The annotation with its geometry scaled by the (x, y) zoom."""
+    out = dict(anno)
+    for key in ("a", "b", "at"):
+        if key in out:
+            out[key] = (out[key][0] * zoom[0], out[key][1] * zoom[1])
+    if "points" in out:
+        out["points"] = [(p[0] * zoom[0], p[1] * zoom[1])
+                         for p in out["points"]]
+    return out
+
+
+def _zoomed_phys(keep, zoom):
+    """The kept chunks with pHYs (pixels per meter) following a
+    reduction: fewer pixels now cover the same length."""
+    out = []
+    for ctype, body in keep:
+        if ctype == b"pHYs" and len(body) == 9:
+            per_x, per_y, unit = struct.unpack(">IIB", body)
+            body = struct.pack(">IIB", max(1, int(round(per_x * zoom[0]))),
+                               max(1, int(round(per_y * zoom[1]))), unit)
+        out.append((ctype, body))
+    return out
+
+
+def _render(blob, annos, ppu, unit, note, legend, s, bg, hide, fonts,
+            box=None):
+    """The export canvas, the source chunks worth keeping and the
+    (x, y) zoom of the picture: (1, 1) unless box - a (width, height)
+    to fit into - made it smaller.  The annotations follow a reduced
+    image the way the viewer shows them zoomed out: their positions
+    scale, strokes and labels keep their size."""
+    width, height, rgba, alpha, keep = _decode_once(blob)
     opaque = not alpha or rgba[3::4].count(255) == width * height
+    zoom = (1.0, 1.0)
+    if box is not None and _fit_size(width, height, box) != (width, height):
+        full_w, full_h = width, height
+        width, height = _fit_size(width, height, box)
+        rgba = _shrink(rgba, full_w, full_h, width, height, opaque)
+        zoom = (width / float(full_w), height / float(full_h))
+        keep = _zoomed_phys(keep, zoom)
+        annos = [_zoomed(anno, zoom) for anno in annos]
     cv = _Canvas(width, height, rgba, opaque)
     cx, cy = width / 2.0, height / 2.0
     view = (width, height)
@@ -3122,8 +3355,8 @@ def _render(blob, annos, ppu, unit, note, legend, s, bg, hide, fonts):
     segs = [(a, b) for _, a, b, _, _ in vis]
     placed, leaders, chips = [], [], {}
     for idx, (anno, a, b, mid_x, mid_y) in enumerate(vis):
-        dist = math.hypot(anno["b"][0] - anno["a"][0],
-                          anno["b"][1] - anno["a"][1])
+        dist = math.hypot((anno["b"][0] - anno["a"][0]) / zoom[0],
+                          (anno["b"][1] - anno["a"][1]) / zoom[1])
         block = _TextBlock(fonts, format_distance(dist, ppu, unit),
                            ruler_px, ruler_bold)
         w, h = block.width + 2 * pad_x, block.height + 2 * pad_y
@@ -3185,7 +3418,7 @@ def _render(blob, annos, ppu, unit, note, legend, s, bg, hide, fonts):
                      max(height, frame.height + 2 * margin), bg)
         frame.draw(cv, width + margin, cv.height - margin - frame.height,
                    (width, 0, cv.width, cv.height))
-    return cv, keep
+    return cv, keep, zoom
 
 
 def _extend(cv, extra_w, new_h, bg):
@@ -3277,8 +3510,8 @@ def export_bytes(blob, annos=(), ppu=None, unit=None, note=None,
                     note, legend)
     annos, ppu, stored_unit, note, legend = parse_metadata(text)
     unit = unit or stored_unit or "um"
-    cv, keep = _render(blob, annos, ppu, unit, note, legend, s, bg, hide,
-                       _font_set(fonts))
+    cv, keep, _ = _render(blob, annos, ppu, unit, note, legend, s, bg, hide,
+                          _font_set(fonts))
     out = _png_encode(cv.width, cv.height, cv.rgba, not cv.opaque, keep)
     return insert_text(out, serialize([], ppu, unit)) if ppu else out
 
@@ -3289,6 +3522,67 @@ def export(path, out_path, **options):
     with open(path, "rb") as handle:
         blob = handle.read()
     _write_new(out_path, export_bytes(blob, **options))
+
+
+def _show_kinds(show):
+    """thumbnail's show argument as a set of EXPORT_HIDE kinds: an
+    iterable of them, one comma-separated string, or "all"."""
+    if isinstance(show, str):
+        show = show.split(",")
+    kinds = set(str(kind).strip().lower() for kind in show or ())
+    kinds.discard("")
+    if "all" in kinds:
+        kinds = set(EXPORT_HIDE)
+    unknown = kinds - set(EXPORT_HIDE)
+    if unknown:
+        raise ValueError("cannot show %s (choose from %s, all)"
+                         % (", ".join(sorted(unknown)),
+                            ", ".join(EXPORT_HIDE)))
+    return kinds
+
+
+def thumbnail_bytes(blob, size=256, show=(), annos=(), ppu=None, unit=None,
+                    note=None, legend=None, scale=1.0, legend_bg="black",
+                    fonts=None):
+    """PNG bytes of the image reduced to fit size, proportions kept:
+    an int bounds the longer side, "WxH" or (W, H) is the box to fit
+    into.  An image that already fits keeps its size - a thumbnail
+    never enlarges.  The pixels are area-averaged, so fine detail
+    fades instead of aliasing.
+
+    By default it is the picture alone.  show names what to draw into
+    it - any of EXPORT_HIDE, or "all" - the way flateyes shows it at
+    that zoom: positions follow the reduced image, strokes and labels
+    keep their size (scale enlarges them, as for export_bytes); a
+    shown legend still gets its own panel beside the sized image,
+    which makes the result larger than size.  annos/ppu/unit/note/
+    legend work as for export_bytes.  The stored ppu is scaled with
+    the image, so a ruler measured on the thumbnail converts to the
+    same real distance."""
+    box = _fit_box(size)
+    s, bg, hide = _export_options(scale, legend_bg,
+                                  set(EXPORT_HIDE) - _show_kinds(show))
+    text = _combine(extract_text(blob), list(annos), ppu, unit or "um",
+                    note, legend)
+    annos, ppu, stored_unit, note, legend = parse_metadata(text)
+    unit = unit or stored_unit or "um"
+    cv, keep, zoom = _render(blob, annos, ppu, unit, note, legend, s, bg,
+                             hide, _font_set(fonts), box)
+    out = _png_encode(cv.width, cv.height, cv.rgba, not cv.opaque, keep)
+    if not ppu:
+        return out
+    # the longer side is the one the rounding distorts least
+    width, height = struct.unpack(">II", blob[16:24])
+    ratio = zoom[0] if width * zoom[0] >= height * zoom[1] else zoom[1]
+    return insert_text(out, serialize([], ppu * ratio, unit))
+
+
+def thumbnail(path, out_path, **options):
+    """thumbnail_bytes for the PNG at path, written to out_path; the
+    source file is never modified."""
+    with open(path, "rb") as handle:
+        blob = handle.read()
+    _write_new(out_path, thumbnail_bytes(blob, **options))
 
 
 def legend_bytes(legend, scale=1.0, legend_bg="black", fonts=None):
@@ -3590,6 +3884,21 @@ def build_parser():
     parser.add_argument("--export-legend", metavar="OUT",
                         help="the legend table alone as a PNG at OUT "
                              "(same OUT rules)")
+    parser.add_argument("--thumbnail", metavar="OUT",
+                        help="a reduced copy of the image alone as a PNG "
+                             "at OUT (same OUT rules; the source is not "
+                             "modified), sized by --size")
+    parser.add_argument("--size", metavar="N|WxH",
+                        help="--thumbnail size: N bounds the longer side, "
+                             "WxH is a box to fit into; proportions are "
+                             "kept and a smaller image is not enlarged "
+                             "(default 256)")
+    parser.add_argument("--show", action="append", metavar="KIND[,KIND]",
+                        help="draw into the --thumbnail, the way flateyes "
+                             "shows it at that zoom: shapes, texts, "
+                             "rulers, note, legend or all (default: "
+                             "nothing; a legend adds its panel beside "
+                             "the sized image)")
     parser.add_argument("--scale", type=float, metavar="S",
                         help="export decoration size: 1 = flateyes at "
                              "100%% zoom (default), 2 = strokes, labels "
@@ -3613,8 +3922,8 @@ def build_parser():
 
 
 def _export_target(template, source):
-    """--export/--export-legend OUT for one source PNG, {stem}/{name}/
-    {dir} filled in; "-" stays stdout."""
+    """--export/--export-legend/--thumbnail OUT for one source PNG,
+    {stem}/{name}/{dir} filled in; "-" stays stdout."""
     if template == "-":
         return template
     name = os.path.basename(source)
@@ -3632,9 +3941,10 @@ def _export_target(template, source):
 
 
 def export_main(parser, args, annos, ppu, unit, note, legend):
-    """--export/--export-legend for every PNG; a file that fails is
-    reported and the rest still run (exit status 1)."""
-    outputs = [t for t in (args.export, args.export_legend) if t is not None]
+    """--export/--export-legend/--thumbnail for every PNG; a file that
+    fails is reported and the rest still run (exit status 1)."""
+    outputs = [t for t in (args.export, args.export_legend, args.thumbnail)
+               if t is not None]
     if outputs.count("-") > 1:
         parser.error("only one export can go to stdout (-)")
     if len(args.png) > 1:
@@ -3648,8 +3958,11 @@ def export_main(parser, args, annos, ppu, unit, note, legend):
         hide.update(v.strip().lower() for v in value.split(",") if v.strip())
     options = {"scale": 1.0 if args.scale is None else args.scale,
                "legend_bg": args.legend_bg or "black", "fonts": args.font}
+    size = 256 if args.size is None else args.size
     try:
         _export_options(options["scale"], options["legend_bg"], hide)
+        show = _show_kinds(",".join(args.show or ()))
+        _fit_box(size)
         fonts = _font_set(args.font)
     except ValueError as exc:
         parser.error(str(exc))
@@ -3665,9 +3978,14 @@ def export_main(parser, args, annos, ppu, unit, note, legend):
             raise ValueError("no legend to export")
         return legend_bytes(lines, **options)
 
+    def thumb(blob):
+        return thumbnail_bytes(blob, size, show, annos, ppu, unit, note,
+                               legend, **options)
+
     jobs = [(t, what, make) for t, what, make in
             ((args.export, "", image),
-             (args.export_legend, "legend ", legend_only)) if t is not None]
+             (args.export_legend, "legend ", legend_only),
+             (args.thumbnail, "thumbnail ", thumb)) if t is not None]
     status = 0
     for path in args.png:
         try:
@@ -3677,6 +3995,11 @@ def export_main(parser, args, annos, ppu, unit, note, legend):
             sys.stderr.write("%s: %s\n" % (path, exc))
             status = 1
             continue
+        if args.export is not None and args.thumbnail is not None:
+            try:   # both draw on the pixels: decode them once
+                _DECODED[:] = [blob, _png_decode(blob)]
+            except ValueError:
+                pass   # each output reports the broken file itself
         for template, what, make in jobs:   # each output on its own
             try:
                 target = _export_target(template, path)
@@ -3692,6 +4015,7 @@ def export_main(parser, args, annos, ppu, unit, note, legend):
             except (OSError, ValueError) as exc:
                 sys.stderr.write("%s: %s\n" % (path, exc))
                 status = 1
+        _DECODED[:] = [None, None]
         for warning in fonts.warnings():
             sys.stderr.write("warning: %s\n" % warning)
     return status
@@ -3704,14 +4028,20 @@ def main(argv=None):
         return selftest()
     if not args.png:
         parser.error("no PNG files given")
-    exporting = args.export is not None or args.export_legend is not None
+    exporting = args.export is not None or args.export_legend is not None \
+        or args.thumbnail is not None
     if exporting and (args.dump or args.strip):
-        parser.error("--export/--export-legend cannot be combined with "
-                     "--dump/--strip")
+        parser.error("--export/--export-legend/--thumbnail cannot be "
+                     "combined with --dump/--strip")
     if not exporting and (args.scale is not None or args.hide or args.font
                           or args.legend_bg is not None):
-        parser.error("--scale/--legend-bg/--hide/--font need --export or "
-                     "--export-legend")
+        parser.error("--scale/--legend-bg/--hide/--font need --export, "
+                     "--export-legend or --thumbnail")
+    if args.thumbnail is None and (args.size is not None or args.show):
+        parser.error("--size/--show need --thumbnail")
+    if args.hide and args.export is None and args.thumbnail is not None:
+        parser.error("--hide applies to --export; a --thumbnail draws "
+                     "only what --show names")
     if args.dump:
         for path in args.png:
             try:
@@ -3973,6 +4303,7 @@ def _selftest_export(check):
     check("export of an unannotated PNG keeps the pixels",
           _png_decode(export_bytes(base, fonts=builtin))[2]
           == _png_decode(base)[2])
+    _selftest_thumbnail(check, base, src, builtin)
     lone = _png_decode(legend_bytes(["box red solid metal"], scale=2,
                                     legend_bg="none", fonts=builtin))
     check("legend alone (scale 2, transparent backdrop)",
@@ -3987,6 +4318,92 @@ def _selftest_export(check):
         hit = system.coverage(face, gid, 24.0, 0.0, 0)
         check("system font renders Hangul (%s)" % os.path.basename(face.path),
               hit is not None and max(hit[4]) == 255)
+
+
+def _selftest_thumbnail(check, base, src, fonts):
+    """The reduction (against an exact area average) and thumbnail_bytes
+    on the 160x120 export fixture: base plain, src annotated."""
+    check("thumbnail size: N, WxH, never enlarging",
+          _fit_size(4624, 3472, _fit_box(256)) == (256, 192)
+          and _fit_size(3472, 4624, _fit_box("320x240")) == (180, 240)
+          and _fit_size(1000, 10, _fit_box((100, 100))) == (100, 1)
+          and _fit_size(100, 50, _fit_box("256")) == (100, 50))
+    bad = 0
+    for size in ("0", "12x", "1x2x3", "big", (0, 5), 70000, None):
+        try:
+            _fit_box(size)
+        except ValueError:
+            bad += 1
+    check("thumbnail size: bad values rejected", bad == 7)
+
+    w, h, new_w, new_h = 23, 17, 5, 4
+    rgba = bytearray((x * 53 + y * 29 + (x * y) % 13 * 17) & 255
+                     for y in range(h) for x in range(4 * w))
+    rgba[3::4] = b"\xff" * (w * h)
+
+    def spans(n, m):   # per output index: [(source index, share of it)]
+        out = []
+        for j in range(m):
+            lo, hi = j * n / float(m), (j + 1) * n / float(m)
+            out.append([(i, min(hi, i + 1) - max(lo, i))
+                        for i in range(int(lo), min(n, int(hi) + 1))
+                        if min(hi, i + 1) - max(lo, i) > 1e-9])
+        return out
+
+    got = _shrink(bytearray(rgba), w, h, new_w, new_h)
+    worst = 0.0
+    rows, cols = spans(h, new_h), spans(w, new_w)
+    for j in range(new_h):
+        for i in range(new_w):
+            for k in range(4):
+                mean = sum(rgba[(y * w + x) * 4 + k] * wy * wx
+                           for y, wy in rows[j] for x, wx in cols[i]) \
+                    * new_w * new_h / float(w * h)
+                worst = max(worst, abs(got[(j * new_w + i) * 4 + k] - mean))
+    check("reduction is the area average (%.2f levels off at most)" % worst,
+          len(got) == new_w * new_h * 4 and worst <= 1.0)
+    check("reduction keeps a flat color and an exact 2:1 mean",
+          _shrink(bytearray(b"\x12\x34\x56\xff") * (37 * 29), 37, 29, 10, 9)
+          == bytearray(b"\x12\x34\x56\xff") * 90
+          and _shrink(bytearray(b"\x00\x10\x20\xff\x64\x30\x20\xff"
+                                b"\x28\x50\x20\xff\x3c\x70\x20\xff"),
+                      2, 2, 1, 1) == bytearray(b"\x32\x40\x20\xff"))
+    check("reduction weighs colors by their alpha",
+          _shrink(bytearray(b"\xff\x00\x00\xff\x00\xff\x00\x00"),
+                  2, 1, 1, 1, False) == bytearray(b"\xff\x00\x00\x80"))
+
+    plain = thumbnail_bytes(src, 80, fonts=fonts)
+    tw, th, px, alpha, _ = _png_decode(plain)
+    check("thumbnail: the image alone, reduced",
+          (tw, th, alpha) == (80, 60, False)
+          and px == bytearray(b"\x30\x60\x90\xff") * (80 * 60))
+    check("thumbnail: ppu follows the reduction",
+          extract_text(plain) == "# flateyes annotations\nppu=1\nunit=um\n")
+    tw, th, px, _, _ = _png_decode(thumbnail_bytes(src, "40x40",
+                                                   show="shapes",
+                                                   fonts=fonts))
+    red = b"\xff\x50\x40\xff"
+    hits = [i // 4 for i in range(0, len(px), 4) if px[i:i + 4] == red]
+    check("thumbnail --show shapes: drawn at the reduced position",
+          (tw, th) == (40, 30) and hits
+          and all(6 <= i % tw <= 19 and 4 <= i // tw <= 14 for i in hits))
+    wide = _png_decode(thumbnail_bytes(src, 80, show="all", fonts=fonts))
+    check("thumbnail --show all: legend panel beside the sized image",
+          wide[0] > 80 and wide[1] >= 60)
+    same = _png_decode(thumbnail_bytes(base, 1000, fonts=fonts))
+    check("thumbnail of a small image keeps its size and pixels",
+          same[:3] == _png_decode(base)[:3])
+    dense = _png_encode(8, 8, bytearray(b"\x40\x40\x40\xff") * 64, False,
+                        [(b"pHYs", struct.pack(">IIB", 4000, 2000, 1))])
+    check("thumbnail scales pHYs",
+          _png_decode(thumbnail_bytes(dense, 4))[4]
+          == [(b"pHYs", struct.pack(">IIB", 2000, 1000, 1))])
+    try:
+        thumbnail_bytes(base, 64, show="shapes,boxes")
+        ok = False
+    except ValueError:
+        ok = True
+    check("thumbnail --show: unknown kind rejected", ok)
 
 
 def selftest():

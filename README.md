@@ -3,7 +3,8 @@
 폐쇄망 리눅스 환경용 초경량 이미지 뷰어 (단일 파일 Python 스크립트).
 동봉된 [`fe_embed.py`](#캡처-시점에-png에-주석-심기-fe_embedpy)로는 뷰어 없이도
 PNG에 주석을 임베드할 수 있다 (대량 캡처 서비스 연동용, 역시 단일 파일).
-주석·legend를 픽셀에 그려 넣은 이미지로 [내보내기](#주석을-그려-넣은-이미지로-내보내기---export)도 된다.
+주석·legend를 픽셀에 그려 넣은 이미지로 [내보내기](#주석을-그려-넣은-이미지로-내보내기---export)도 되고,
+지정한 크기로 줄인 [축소본(썸네일)](#축소본썸네일-내보내기---thumbnail)도 만든다.
 
 eog를 대체하기 위해 만들어졌으며, eog의 두 가지 문제를 동시에 해결한다:
 
@@ -494,7 +495,7 @@ annos, ppu, unit, note, legend = fe.read("shot_0001.png")
 
 `python3 fe_embed.py --selftest`를 flateyes.py 옆에서 실행하면 모든 주석
 종류를 양쪽 구현으로 교차 왕복시켜 포맷 호환을 검증한다 (둘 중 한쪽의
-포맷을 수정했다면 반드시 실행). 아래 내보내기 기능(PNG 디코더·렌더링)과
+포맷을 수정했다면 반드시 실행). 아래 내보내기 기능(PNG 디코더·렌더링·축소)과
 ruler 라벨 문구·배치가 뷰어와 같은지도 함께 검사한다.
 
 ### 주석을 그려 넣은 이미지로 내보내기 (`--export`)
@@ -579,6 +580,60 @@ png = fe.legend_bytes(["box green hatch oxide",        # 정의 줄 -> legend PN
 
 `export_bytes`/`export`도 `annos`·`ppu`·`unit`·`note`·`legend`를 받아 CLI와
 같은 규칙(주석은 추가, 나머지는 대체)으로 그린다.
+
+### 축소본(썸네일) 내보내기 (`--thumbnail`)
+
+`fe_embed.py --thumbnail OUT`은 이미지를 **지정한 크기 안에 들어가도록 줄인
+새 PNG**를 만든다. 목록·미리보기용 썸네일을 캡처 서비스에서 바로 만드는
+용도이며, 원본 파일은 수정하지 않는다.
+
+```sh
+# 긴 변이 256px이 되도록 (--size를 생략하면 256)
+python3 fe_embed.py --thumbnail shot_thumb.png shot.png
+
+# 320x240 상자 안에 맞춰서, 여러 파일 일괄
+python3 fe_embed.py --thumbnail 'thumb/{stem}.png' --size 320x240 shots/*.png
+
+# 도형과 ruler를 그려 넣은 썸네일
+python3 fe_embed.py --thumbnail shot_thumb.png --size 512 \
+                    --show shapes,rulers shot.png
+
+# 주석을 그린 원본 크기 사본과 썸네일을 한 번에
+python3 fe_embed.py --export 'out/{stem}_view.png' \
+                    --thumbnail 'out/{stem}_thumb.png' shots/*.png
+```
+
+- `--size N`은 긴 변을 N픽셀로, `--size WxH`는 가로 W·세로 H 상자 안에
+  맞춘다. 어느 쪽이든 **가로세로 비율은 유지**하고, 이미 그보다 작은 이미지는
+  **확대하지 않고** 원래 크기로 둔다. 생략하면 256.
+- **기본은 이미지 픽셀만 줄인다** — 주석·노트·legend는 그리지 않는다.
+- `--show KIND[,KIND]`로 `shapes`·`texts`·`rulers`·`note`·`legend`(또는
+  `all`)를 그려 넣을 수 있다. 뷰어가 그 배율로 축소해 보여줄 때의 모양이다:
+  위치는 줄어든 이미지를 따라가고 선 굵기·글자 크기는 줄지 않으며(`--scale`로
+  조절, 예: `--scale 0.5`), ruler 라벨은 원본 기준 거리를 표시한다.
+  `legend`를 그리면 `--export`처럼 옆에 패널이 붙어 결과가 `--size`보다
+  커진다.
+- 축소는 **면적 평균**이다 — 결과 픽셀 하나는 그것이 덮는 원본 픽셀들의
+  평균(가장자리 픽셀은 덮인 비율만큼)이라, 가는 선이나 점이 건너뛰어
+  사라지지 않고 흐려진다. 투명 픽셀이 있는 이미지는 색을 알파만큼만 반영해
+  투명 경계가 어두워지지 않는다.
+- 결과 PNG에는 주석 메타데이터를 넣지 않는다. PPU는 **축소 비율만큼 줄여서**
+  기록하므로 썸네일에서 측정해도 같은 실제 거리가 나온다. 색 공간 정보는
+  복사하고 pHYs도 비율에 맞춰 바꾼다.
+- `--export`·`--export-legend`와 한 명령에 같이 쓸 수 있다 (`--hide`는
+  `--export`에, `--show`는 `--thumbnail`에만 적용). 출력 경로 규칙
+  (`{stem}`·`{name}`·`{dir}`, `-`는 표준 출력)과 `--box`·`--json` 등 주석
+  옵션의 반영 방식도 `--export`와 같다.
+- 큰 이미지도 빠르다: 4096×4096 PNG를 256px로 줄이는 데 약 1초
+  (`--export`와 함께 쓰면 디코딩은 한 번만 한다).
+
+파이썬에서는:
+
+```python
+fe.thumbnail("shot.png", "shot_thumb.png", size=256)       # 긴 변 256px
+png = fe.thumbnail_bytes(png_bytes, size="320x240",        # 상자에 맞춤
+                         show="shapes")                     # 도형 포함
+```
 
 ### 썸네일 브라우저
 
