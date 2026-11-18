@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.23.0"
+VERSION = "1.24.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -722,6 +722,183 @@ def write_png_metadata(path, text):
         raise
 
 
+def metadata_paths(path):
+    """Sidecar and cache candidates for an image's metadata (needs GLib)."""
+    digest = hashlib.sha1(path.encode("utf-8")).hexdigest()
+    return (path + ".fe",
+            os.path.join(GLib.get_user_cache_dir(), "flateyes",
+                         digest + ".fe"))
+
+
+def saved_metadata(path, candidates):
+    """An image's metadata lines as Ctrl+S left them, and whether they
+    came from the PNG itself: for a PNG the embedded chunk is
+    authoritative, otherwise (and for a PNG annotated by an older
+    build) the first readable candidate file wins.  (None, False) when
+    there is nothing."""
+    if is_png_file(path):
+        embedded = read_png_metadata(path)
+        if embedded is not None:
+            return embedded.splitlines(), True
+    for meta_path in candidates:
+        try:
+            with open(meta_path, "r", encoding="utf-8") as handle:
+                return handle.read().splitlines(), False
+        except OSError:
+            continue
+    return None, False
+
+
+# ---------------------------------------------------------------------------
+# layer compositing: the viewer's comparison view and -c --composite
+# ---------------------------------------------------------------------------
+
+def import_pixbuf():
+    """GdkPixbuf and GLib alone - all a --composite needs: no Gtk, so no
+    X display either."""
+    global GdkPixbuf, GLib
+    try:
+        import gi
+        import warnings
+        warnings.simplefilter("ignore", getattr(
+            gi, "PyGIDeprecationWarning", DeprecationWarning))
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf as _GdkPixbuf, GLib as _GLib
+    except (ImportError, ValueError) as exc:
+        sys.stderr.write("%s: PyGObject with GdkPixbuf is required (%s)\n"
+                         % (APP, exc))
+        sys.exit(3)
+    GdkPixbuf, GLib = _GdkPixbuf, _GLib
+
+
+def layer_layout(layers):
+    """Each layer's top-left in base-image pixels - centered on the base
+    (layer 1, rounded down to whole pixels) plus its own offset - and
+    the bounds (x, y, w, h) of the canvas holding them all.  Hidden
+    layers count too, so switching one off never resizes the view."""
+    base = layers[0]["pixbuf"]
+    base_w, base_h = base.get_width(), base.get_height()
+    spots = [((base_w - layer["pixbuf"].get_width()) // 2
+              + layer["offset"][0],
+              (base_h - layer["pixbuf"].get_height()) // 2
+              + layer["offset"][1]) for layer in layers]
+    x0 = min(x for x, _ in spots)
+    y0 = min(y for _, y in spots)
+    x1 = max(x + layer["pixbuf"].get_width()
+             for (x, _), layer in zip(spots, layers))
+    y1 = max(y + layer["pixbuf"].get_height()
+             for (_, y), layer in zip(spots, layers))
+    return spots, (x0, y0, x1 - x0, y1 - y0)
+
+
+def layer_center(layers, spots, bounds):
+    """The canvas middle in base coordinates (pixels about the base's
+    center): what the base's annotations shift by on the composite."""
+    base = layers[0]["pixbuf"]
+    bx, by, bw, bh = bounds
+    return (bx + bw / 2.0 - spots[0][0] - base.get_width() / 2.0,
+            by + bh / 2.0 - spots[0][1] - base.get_height() / 2.0)
+
+
+def compose_layers(layers, spots, bounds):
+    """The visible layers alpha-blended bottom up into a pixbuf of the
+    bounds (GdkPixbuf's composite: C code, exact at 100%), or None when
+    memory runs out.  Uncovered canvas stays transparent, so the view's
+    background shows there."""
+    bx, by, bw, bh = bounds
+    shown = [(layer, spot) for layer, spot in zip(layers, spots)
+             if layer["visible"] and layer["opacity"] > 0]
+    dest = None
+    if shown:
+        src, spot = shown[0][0]["pixbuf"], shown[0][1]
+        if shown[0][0]["opacity"] >= 100 and not src.get_has_alpha() \
+                and spot == (bx, by) \
+                and (src.get_width(), src.get_height()) == (bw, bh):
+            # An opaque bottom layer filling the canvas: start from its
+            # pixels, no alpha channel to blend or draw.  Alone it is
+            # the picture itself (nothing writes into it).
+            shown = shown[1:]
+            dest = src.copy() if shown else src
+            if dest is None:
+                return None
+    if dest is None:
+        dest = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8,
+                                    bw, bh)
+        if dest is None:
+            return None
+        dest.fill(0x00000000)
+    for layer, (x, y) in shown:
+        src = layer["pixbuf"]
+        dx, dy = x - bx, y - by
+        src.composite(dest, dx, dy, src.get_width(), src.get_height(),
+                      dx, dy, 1.0, 1.0, GdkPixbuf.InterpType.NEAREST,
+                      int(round(layer["opacity"] * 255 / 100.0)))
+    return dest
+
+
+def export_composite(specs, out_path, ppu=None, unit=None, note=None,
+                     legend=None, legend_entries=None, annos=()):
+    """-c ... --composite OUT: write the blend of the layers ({path,
+    opacity, offset}, bottom first) as a PNG without opening a window -
+    the picture Layers > Save Composite saves, with the same metadata:
+    the base's saved annotations, PPU, note and text legend, this
+    command's -p/-u/--note/-l/DRAW options over them, all moved to the
+    composite's own center.  Returns the exit code."""
+    layers = []
+    for index, spec in enumerate(specs):
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file(spec["path"])
+            pixbuf = pixbuf.apply_embedded_orientation() or pixbuf
+        except GLib.Error as exc:
+            sys.stderr.write("%s: %s: %s\n" % (APP, spec["path"],
+                                               exc.message))
+            return 1
+        layers.append(Viewer.new_layer(spec["path"], pixbuf, index, spec))
+    if legend is not None:
+        info = GdkPixbuf.Pixbuf.get_file_info(legend)
+        if (info[0] if isinstance(info, tuple) else info) is None:
+            legend_entries, error = parse_legend_file(legend)
+            if error:  # the request-style "ERR ..." of the viewer
+                sys.stderr.write("%s: %s\n" % (
+                    APP, error[4:] if error.startswith("ERR ") else error))
+                return 2
+        else:  # an image legend only ever overlays the window
+            sys.stderr.write("%s: an image legend is not part of the "
+                             "composite: %s\n" % (APP, legend))
+    spots, bounds = layer_layout(layers)
+    composite = compose_layers(layers, spots, bounds)
+    if composite is None:
+        sys.stderr.write("%s: not enough memory to compose %dx%d pixels\n"
+                         % ((APP,) + bounds[2:]))
+        return 1
+    base = layers[0]["path"]
+    lines, _ = saved_metadata(base, metadata_paths(base))
+    meta = Viewer.parse_metadata(lines)
+    # request fields beat the saved values, as when the viewer opens it
+    cx, cy = layer_center(layers, spots, bounds)
+    text_lines = Viewer.metadata_lines(
+        ppu if ppu is not None else meta["ppu"],
+        unit or meta["unit"] or "um",
+        note.strip() if note and note.strip() else meta["note"],
+        legend_entries if legend_entries is not None else meta["legend"],
+        meta["annos"] + list(annos), shift=(-cx, -cy))
+    try:
+        composite.savev(out_path, "png", [], [])
+        if text_lines:
+            write_png_metadata(out_path, "# flateyes annotations\n"
+                               + "\n".join(text_lines) + "\n")
+    except GLib.Error as exc:
+        sys.stderr.write("%s: %s: %s\n" % (APP, out_path, exc.message))
+        return 1
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("%s: %s: %s\n" % (APP, out_path, exc))
+        return 1
+    sys.stdout.write("%s: %dx%d, %d layers\n" % (
+        out_path, composite.get_width(), composite.get_height(),
+        len(layers)))
+    return 0
+
+
 class Viewer(object):
     ZOOM_STEP = 1.25             # zoom step below 100%
     ZOOM_MIN = 0.05
@@ -763,6 +940,7 @@ class Viewer(object):
     DEFAULT_BG = "#000000"
     HELP_KEYS = (("+/-", "zoom"), ("0", "1:1"), ("f", "fit"),
                  ("Enter", "full"), (",/.", "file"), ("b", "browse"),
+                 ("Ctrl+L", "layers"),
                  ("drag", "pan"), ("Ctrl+wheel", "zoom"),
                  ("right-drag", "zoom box"),
                  ("r", "ruler"), ("d", "draw"), ("t", "text"),
@@ -775,7 +953,7 @@ class Viewer(object):
 
     def __init__(self, server_sock, first_path, first_legend=None,
                  ppu=None, unit=None, stack=False, levels=None,
-                 annos=None, note=None, legend_entries=None):
+                 annos=None, note=None, legend_entries=None, layers=None):
         self.server_sock = server_sock
         self.path = None
         self.capture_pending = False  # a Ctrl+C grab is waiting to run
@@ -795,6 +973,24 @@ class Viewer(object):
         self.level_index = 0
         self.view_scale = 1.0
         self.pending_center = None  # world point to re-center on after render
+        # Layer comparison (Ctrl+L, -c): two or more images stacked in one
+        # view, each with its own visibility, opacity and position.  The
+        # bottom one (layer 1) is the base: the coordinates, annotations
+        # and saved metadata on screen are its own.  self.pixbuf becomes
+        # the composite of the visible layers, rebuilt on every change,
+        # so zooming, tiles, edge snap and captures work on what is shown.
+        self.layer_mode = False
+        self.layers = []            # [{path, pixbuf, visible, opacity,
+                                    # offset}] bottom first; opacity 0-100,
+                                    # offset px off the centered spot
+        self.layer_active = 0       # the layer the keys and buttons act on
+        self.layer_panel_visible = True  # "l"
+        self.layer_align = False    # "a": drag/arrows move the active layer
+        self.layer_drag = None      # (x_root, y_root, offset) of a move drag
+        self.layer_geom = None      # (canvas bounds, base spot) composed
+        self.layer_pending = None   # idle source of a coalesced rebuild
+        self.layer_syncing = False  # panel widgets being set from the state
+        self.layer_rows = []        # per layer: (check, name, scale, percent)
         # Overlay visibility in three switches: "?" the key strip and the
         # bottom readouts (zoom/size at the left, path at the right), "i"
         # the image's own info (legend, note, next-level outline), Tab the
@@ -838,6 +1034,8 @@ class Viewer(object):
         self.browser_view.set_pixbuf_column(0)
         self.browser_view.set_text_column(1)
         self.browser_view.set_item_width(self.THUMB_SIZE + 16)
+        # Ctrl/Shift+click pick several images: "c" compares them as layers
+        self.browser_view.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
         self.browser_view.connect("item-activated", self.on_browser_activate)
         self.browser_scroll = Gtk.ScrolledWindow()
         self.browser_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,
@@ -1018,7 +1216,8 @@ class Viewer(object):
             b"#flateyes-status { background-color: rgba(0,0,0,0.6);"
             b" color: #f0f0f0; padding: 2px 9px; border-radius: 4px;"
             b" font-size: 11px; }"
-            b"#flateyes-legend { background-color: rgba(0,0,0,0.78); }")
+            b"#flateyes-legend { background-color: rgba(0,0,0,0.78); }"
+            b"#flateyes-layers { background-color: rgba(0,0,0,0.78); }")
         for widget in (self.ruler_label, self.help_label, self.toast_label,
                        self.status_label, self.path_label, self.note_label):
             widget.get_style_context().add_provider(
@@ -1107,6 +1306,69 @@ class Viewer(object):
         self.legend_frame.set_margin_bottom(40)  # clear the path readout
         self.legend_frame.set_no_show_all(True)
 
+        # Layer panel ("l", top-right): a row per layer, the top layer
+        # first - visibility box, number and name (a click selects it),
+        # opacity slider - then the active layer's buttons and the
+        # captures.  Nothing in it takes the keyboard focus, so every key
+        # keeps going to the view.  A long list scrolls (fit_layer_panel).
+        self.layer_grid = Gtk.Grid()
+        self.layer_grid.set_column_spacing(6)
+        self.layer_grid.set_row_spacing(2)
+        self.layer_scroll = self.transparent_scroller()
+        self.layer_scroll.add(self.layer_grid)
+        layer_title = Gtk.Label()
+        layer_title.set_markup('<span foreground="#f0f0f0" weight="bold">'
+                               'Layers</span>')
+        layer_title.set_xalign(0)
+        self.layer_info = Gtk.Label()   # the active layer: size, offset
+        self.layer_info.set_xalign(0)
+        self.layer_move_button = self.panel_button(
+            "Move", lambda: self.set_layer_align(not self.layer_align),
+            toggle=True)
+        self.layer_center_button = self.panel_button("Center",
+                                                     self.center_layer)
+        self.layer_remove_button = self.panel_button("Remove",
+                                                     self.remove_layer)
+        edit_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                           spacing=4)
+        for button in (self.layer_move_button, self.layer_center_button,
+                       self.layer_remove_button,
+                       self.panel_button("Add...", self.ask_add_layers)):
+            edit_row.pack_start(button, False, False, 0)
+        capture_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                              spacing=4)
+        for text, action in (("Copy View", self.copy_view_to_clipboard),
+                             ("Save View...", self.save_view_as),
+                             ("Save Composite...", self.save_composite_as)):
+            capture_row.pack_start(self.panel_button(text, action),
+                                   False, False, 0)
+        layer_hint = Gtk.Label()
+        layer_hint.set_markup(
+            '<span foreground="#a8a8a8" size="small">1-9 on/off  ·  [ ] '
+            'select  ·  { } opacity  ·  a move  ·  l hides</span>')
+        layer_hint.set_xalign(0)
+        self.layer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                 spacing=4)
+        for setter in (self.layer_box.set_margin_start,
+                       self.layer_box.set_margin_end,
+                       self.layer_box.set_margin_top,
+                       self.layer_box.set_margin_bottom):
+            setter(7)
+        for child in (layer_title, self.layer_scroll, self.layer_info,
+                      edit_row, capture_row, layer_hint):
+            self.layer_box.pack_start(child, False, False, 0)
+        self.layer_box.show_all()
+        self.layer_frame = Gtk.Frame()
+        self.layer_frame.set_name("flateyes-layers")
+        self.layer_frame.get_style_context().add_provider(
+            css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.layer_frame.add(self.layer_box)
+        self.layer_frame.set_halign(Gtk.Align.END)
+        self.layer_frame.set_valign(Gtk.Align.START)
+        self.layer_frame.set_margin_top(48)   # below the key help strip
+        self.layer_frame.set_margin_end(8)
+        self.layer_frame.set_no_show_all(True)
+
         self.overlay = Gtk.Overlay()
         self.overlay.add(self.scroll)
         self.overlay.add_overlay(self.hint_image)
@@ -1123,6 +1385,7 @@ class Viewer(object):
         self.overlay.add_overlay(self.status_label)
         self.overlay.add_overlay(self.path_label)
         self.overlay.add_overlay(self.note_scroll)
+        self.overlay.add_overlay(self.layer_frame)  # takes clicks
         self.overlay.add_overlay(self.toast_label)
         for child in (self.legend_frame, self.hint_image, self.anno_image,
                       self.ruler_line, self.ruler_label, self.snap_marker,
@@ -1151,8 +1414,10 @@ class Viewer(object):
         if levels is None and not stack and os.path.isdir(first_path):
             start_folder = os.path.abspath(first_path)
         if start_folder is None:
-            error = self.load(first_path, first_legend, stack=stack,
-                              levels=levels, legend_entries=legend_entries)
+            error = self.load_layered(first_path, first_legend, stack=stack,
+                                      levels=levels,
+                                      legend_entries=legend_entries,
+                                      layers=layers)
             if error != "OK":
                 sys.stderr.write("%s\n" % error)
                 sys.exit(1)
@@ -1165,6 +1430,7 @@ class Viewer(object):
                                          int(work_h * 0.85))
         self.window.show_all()
         self.apply_help_visibility()
+        self.apply_layer_panel_visibility()
         if start_folder is not None:
             self.enter_browser(start_folder)
 
@@ -1203,22 +1469,40 @@ class Viewer(object):
 
     def open_request(self, path, legend=None, ppu=None, unit=None,
                      stack=False, levels=None, annos=None, note=None,
-                     legend_entries=None):
+                     legend_entries=None, layers=None):
         """An incoming open: folders switch to the thumbnail browser,
-        anything else loads as an image/stack."""
-        if levels is None and not stack and os.path.isdir(path):
+        anything else loads as an image/stack - or, given layers
+        ([{path, opacity, offset}], path = the first), as a comparison."""
+        if not layers and levels is None and not stack \
+                and os.path.isdir(path):
             if annos or note or legend_entries:
                 return "ERR annotations need an image, not a folder: %s" \
                     % path
             self.enter_browser(os.path.abspath(path))
             return "OK"
-        result = self.load(path, legend, ppu, unit, stack, levels,
-                           legend_entries)
+        result = self.load_layered(path, legend, ppu, unit, stack, levels,
+                                   legend_entries, layers)
         if result == "OK":
             self.apply_request_annotations(annos or [])
             self.apply_request_note(note)
             if self.browser_active:
                 self.leave_browser()
+        return result
+
+    def load_layered(self, path, legend_path=None, ppu=None, unit=None,
+                     stack=False, levels=None, legend_entries=None,
+                     layers=None):
+        """load(), then stack the other layers over it.  Every layer
+        image decodes first, so a bad one leaves the window untouched."""
+        decoded = None
+        if layers and len(layers) > 1:
+            decoded, error = self.decode_layers(layers[1:])
+            if error:
+                return error
+        result = self.load(path, legend_path, ppu, unit, stack, levels,
+                           legend_entries)
+        if result == "OK" and decoded is not None:
+            result = self.attach_layers(decoded, layers[0])
         return result
 
     def load(self, path, legend_path=None, ppu=None, unit=None, stack=False,
@@ -1290,6 +1574,7 @@ class Viewer(object):
             levels = [{"path": path, "ppu": 1.0, "center": (0.0, 0.0),
                        "pixbuf": pixbuf}]
 
+        self.reset_layers()  # a comparison ends with the next image
         self.path = path
         self.stack_mode = stack
         self.levels = levels
@@ -1361,6 +1646,9 @@ class Viewer(object):
     def browse_folder(self, step):
         if self.stack_mode:  # the folder holds the stack's own level images
             self.show_toast("folder browsing is off in stack mode")
+            return
+        if self.layer_mode:  # a stray , or . must not end the comparison
+            self.show_toast("folder browsing is off while comparing layers")
             return
         files = self.folder_images()
         current = os.path.abspath(self.path or "")
@@ -1599,7 +1887,8 @@ class Viewer(object):
             ndirs = len(self.browser_dir_keys)
             self.browser_status.set_text(
                 "%d folder%s, %d image%s   "
-                "(Enter opens, BackSpace up, Esc back, q quits)"
+                "(Enter opens, Ctrl+click picks more and c compares them,"
+                " BackSpace up, Esc back, q quits)"
                 % (ndirs, "" if ndirs == 1 else "s",
                    len(images), "" if len(images) == 1 else "s"))
         return False
@@ -1852,6 +2141,31 @@ class Viewer(object):
         if result == "OK":
             self.leave_browser()
         else:
+            self.browser_status.set_text(result)
+
+    def browser_picked(self):
+        """The images selected in the browser, in display order."""
+        picked = []
+        for tree_path in self.browser_view.get_selected_items():
+            row = self.browser_store[tree_path]
+            if not row[3]:  # folders do not stack
+                picked.append((tree_path.get_indices()[0], row[2]))
+        return [path for _, path in sorted(picked)]
+
+    def compare_selected(self):
+        """Browser "c": open the selected images as layers, the first in
+        the list at the bottom."""
+        paths = self.browser_picked()
+        if len(paths) < 2:
+            self.browser_status.set_text(
+                "pick two or more images to compare (Ctrl+click), then c")
+            return
+        if not self.confirm_unsaved():
+            return
+        result = self.open_request(paths[0], layers=[
+            {"path": path, "opacity": None, "offset": None}
+            for path in paths])
+        if result != "OK":
             self.browser_status.set_text(result)
 
     def image_size(self):
@@ -2165,10 +2479,17 @@ class Viewer(object):
 
     def update_title(self):
         name = os.path.basename(self.path or "")
+        if self.layer_mode:  # the base's name: its annotations are shown
+            if len(self.layers) == 2:
+                name += " + " + os.path.basename(self.layers[1]["path"])
+            else:
+                name += " + %d layers" % (len(self.layers) - 1)
         if self.anno_notable:
             name = "*" + name  # unsaved changes beyond mere rulers
         self.window.set_title("%s - %s" % (name, APP_TITLE))
-        full = self.path or ""
+        # the path readout follows the selected layer
+        full = self.layers[self.layer_active]["path"] if self.layer_mode \
+            else self.path or ""
         shown = self.shorten_path(full)
         self.path_tooltip = full if shown != full else None
         self.path_label.set_text(shown)
@@ -2186,6 +2507,12 @@ class Viewer(object):
                                              len(self.levels)))
                          + " " + GLib.markup_escape_text(
                              os.path.basename(level["path"])))
+        elif self.layer_mode:  # the size that follows is the composite's
+            layer = self.layers[self.layer_active]
+            parts.append("layer " + value % ("%d/%d" % (
+                self.layer_active + 1, len(self.layers)))
+                + " " + GLib.markup_escape_text(
+                    os.path.basename(layer["path"])))
         parts.append(value % ("%dx%d" % (img_w, img_h)))
         if self.animation is not None:
             parts.append("animation")
@@ -2196,6 +2523,560 @@ class Viewer(object):
                 parts.append(value % self.trim_decimal(ppu, 4) + " px/"
                              + GLib.markup_escape_text(self.unit))
         self.status_label.set_markup(" · ".join(parts))
+
+    # -- layer comparison (Ctrl+L, -c) ---------------------------------------
+
+    def decode_layers(self, specs):
+        """Decode the images of layer specs ({path, opacity, offset}):
+        ([(spec, pixbuf)], None), or (None, error) at the first that
+        fails.  An animation stacks as its first frame."""
+        decoded = []
+        for spec in specs:
+            path = spec["path"]
+            if not os.path.isfile(path):
+                return None, "ERR no such file: %s" % path
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+                pixbuf = pixbuf.apply_embedded_orientation() or pixbuf
+            except GLib.Error as exc:
+                return None, "ERR %s: %s" % (path, exc.message)
+            decoded.append((spec, pixbuf))
+        return decoded, None
+
+    @staticmethod
+    def new_layer(path, pixbuf, index, spec=None):
+        """A layer dict.  Without an explicit opacity every layer weighs
+        the same in the blend: the k-th from the bottom (0-based) covers
+        1/(k+1) of what lies below it - 100, 50, 33, 25 ... percent."""
+        spec = spec or {}
+        opacity = spec.get("opacity")
+        if opacity is None:
+            opacity = int(round(100.0 / (index + 1)))
+        return {"path": os.path.abspath(path), "pixbuf": pixbuf,
+                "visible": True, "opacity": opacity,
+                "offset": tuple(spec.get("offset") or (0, 0))}
+
+    def attach_layers(self, decoded, base_spec=None):
+        """Stack decoded images [(spec, pixbuf)] over the view, the last
+        one on top; the first time, the image on screen becomes layer 1,
+        the base.  The newest layer ends up selected."""
+        if self.stack_mode:
+            return "ERR layers need a single image, not a stack"
+        if self.pixbuf is None:
+            if self.animation is None:
+                return "ERR no image to stack layers on"
+            # an animated base compares as its first frame
+            still = self.animation.get_static_image()
+            self.animation = None
+            self.levels[0]["pixbuf"] = self.pixbuf = still
+            self.rendered_size = None
+        if not self.layer_mode:
+            base = self.levels[0]["pixbuf"]
+            self.layers = [self.new_layer(self.path, base, 0, base_spec)]
+            self.layer_mode = True
+            self.layer_panel_visible = True
+            # the single image's own frame, so the view holds still
+            # unless the new layers stick out of it
+            self.layer_geom = ((0, 0, base.get_width(), base.get_height()),
+                               (0, 0))
+        for spec, pixbuf in decoded:
+            self.layers.append(self.new_layer(spec["path"], pixbuf,
+                                              len(self.layers), spec))
+        self.layer_active = len(self.layers) - 1
+        self.build_layer_panel()
+        self.apply_layer_panel_visibility()
+        self.compose_view()
+        return "OK"
+
+    def reset_layers(self):
+        """Drop the comparison state (load() of the next image)."""
+        if self.layer_pending is not None:
+            GLib.source_remove(self.layer_pending)
+            self.layer_pending = None
+        self.layer_mode = False
+        self.layers = []
+        self.layer_active = 0
+        self.layer_align = False
+        self.layer_drag = None
+        self.layer_geom = None
+        self.layer_rows = []
+        for child in self.layer_grid.get_children():
+            child.destroy()
+        self.layer_frame.hide()
+
+    def leave_layer_mode(self):
+        """Back to the base image alone, once the others are removed.
+        Its coordinates never changed, so the view keeps its spot."""
+        world = None
+        if not self.fit_mode and self.rendered_size is not None:
+            world = self.pending_center or self.viewport_center_world()
+        base = self.layers[0]["pixbuf"]
+        self.reset_layers()
+        level = self.levels[0]
+        level["pixbuf"] = self.pixbuf = base
+        level["center"] = (0.0, 0.0)
+        self.snap_cache = self.snap_last = None
+        self.anno_drawn = self.ruler_drawn = self.hint_drawn = None
+        self.pending_center = world
+        before = self.rendered_size
+        self.rendered_size = None
+        self.rescale()
+        if world is not None and self.rendered_size == before:
+            self.apply_pending_center()
+        self.set_viewport_cursor(self.tool_cursor())
+        self.update_mode_toast()
+
+    def compose_view(self):
+        """Rebuild the composite (compose_layers, the same picture a
+        --composite writes) and put it on screen.  The canvas grows and
+        shrinks with the layer positions; while zoomed in, the spot of
+        the layout under the view center stays put, so a moved layer
+        slides and everything else holds still."""
+        if not self.layer_mode:
+            return
+        spots, bounds = layer_layout(self.layers)
+        geom = (bounds, spots[0])
+        moved = geom != self.layer_geom or self.rendered_size is None
+        keep = None
+        if moved and not self.fit_mode and self.layer_geom is not None:
+            world = self.pending_center or self.viewport_center_world()
+            if world is not None:
+                # world = base pixels about the base center: the same
+                # layout point, seen from where the base sits now
+                old_x, old_y = self.layer_geom[1]
+                keep = (world[0] + old_x - spots[0][0],
+                        world[1] + old_y - spots[0][1])
+        composite = compose_layers(self.layers, spots, bounds)
+        if composite is None:
+            self.show_toast("Not enough memory to compose %dx%d pixels"
+                            % bounds[2:])
+            return
+        level = self.levels[0]
+        level["pixbuf"] = self.pixbuf = composite
+        level["center"] = layer_center(self.layers, spots, bounds)
+        self.layer_geom = geom
+        self.snap_cache = self.snap_last = None  # new pixels under the snap
+        if moved:
+            # the world <-> pixel mapping moved: re-place every overlay
+            self.anno_drawn = self.ruler_drawn = self.hint_drawn = None
+            if keep is not None:
+                self.pending_center = keep
+            before = self.rendered_size
+            self.rendered_size = None
+            self.rescale()
+            if keep is not None and self.rendered_size == before:
+                self.apply_pending_center()  # no new allocation to wait for
+        else:
+            self.update_tile(force=True)
+        self.update_title()
+        self.sync_layer_panel()
+
+    def refresh_layers(self):
+        """Compose once the pending events are handled: a slider drag or
+        a held arrow key brings far more changes than can be drawn, so
+        only the latest state is composed."""
+        if self.layer_pending is None:
+            self.layer_pending = GLib.idle_add(self.on_layer_idle)
+
+    def on_layer_idle(self):
+        self.layer_pending = None
+        self.compose_view()
+        return False
+
+    def flush_layers(self):
+        """Compose a change still waiting in refresh_layers right now."""
+        if self.layer_pending is not None:
+            GLib.source_remove(self.layer_pending)
+            self.layer_pending = None
+            self.compose_view()
+
+    def panel_button(self, text, action, toggle=False):
+        """A small layer-panel button that never takes the focus."""
+        button = Gtk.ToggleButton() if toggle else Gtk.Button()
+        label = Gtk.Label()
+        label.set_markup('<span size="small">%s</span>'
+                         % GLib.markup_escape_text(text))
+        button.add(label)
+        button.set_can_focus(False)
+        button.connect("toggled" if toggle else "clicked",
+                       self.on_panel_button, action)
+        return button
+
+    def on_panel_button(self, button, action):
+        if not self.layer_syncing:  # set_active() in a sync toggles too
+            action()
+
+    def build_layer_panel(self):
+        """One panel row per layer, the top one first (as they stack)."""
+        for child in self.layer_grid.get_children():
+            child.destroy()
+        self.layer_rows = [None] * len(self.layers)
+        for row, index in enumerate(reversed(range(len(self.layers)))):
+            layer = self.layers[index]
+            check = Gtk.CheckButton()
+            check.set_can_focus(False)
+            check.set_active(layer["visible"])
+            check.set_tooltip_text("show / hide" + (
+                "  (key %d)" % (index + 1) if index < 9 else ""))
+            check.connect("toggled", self.on_layer_check, index)
+            name = Gtk.Label()
+            name.set_xalign(0)
+            name.set_max_width_chars(24)
+            name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            pick = Gtk.EventBox()
+            pick.set_visible_window(False)  # the panel backdrop shows
+            pick.add(name)
+            pick.set_tooltip_text("%s\n%dx%d" % (
+                layer["path"], layer["pixbuf"].get_width(),
+                layer["pixbuf"].get_height()))
+            pick.connect("button-press-event", self.on_layer_pick, index)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,
+                                             0, 100, 1)
+            scale.set_digits(0)
+            scale.set_draw_value(False)
+            scale.set_can_focus(False)
+            scale.set_size_request(110, -1)
+            scale.set_value(layer["opacity"])
+            scale.connect("value-changed", self.on_layer_scale, index)
+            percent = Gtk.Label()
+            percent.set_width_chars(4)
+            percent.set_xalign(1)
+            for col, widget in enumerate((check, pick, scale, percent)):
+                self.layer_grid.attach(widget, col, row, 1, 1)
+            self.layer_rows[index] = (check, name, scale, percent)
+        self.layer_grid.show_all()
+        self.sync_layer_panel()
+        self.fit_layer_panel()
+
+    def layer_offset_text(self):
+        dx, dy = self.layers[self.layer_active]["offset"]
+        if not dx and not dy:
+            return "centered"
+        return "offset %+d, %+d px" % (dx, dy)
+
+    def sync_layer_panel(self):
+        """Mirror the layer state in the panel widgets."""
+        if not self.layer_mode or len(self.layer_rows) != len(self.layers):
+            return
+        self.layer_syncing = True
+        try:
+            for index, layer in enumerate(self.layers):
+                check, name, scale, percent = self.layer_rows[index]
+                check.set_active(layer["visible"])
+                if int(round(scale.get_value())) != layer["opacity"]:
+                    scale.set_value(layer["opacity"])
+                active = index == self.layer_active
+                color = "#ffd819" if active else \
+                    "#f0f0f0" if layer["visible"] else "#8c8c8c"
+                name.set_markup('<span foreground="%s"%s>%d  %s</span>' % (
+                    color, ' weight="bold"' if active else "", index + 1,
+                    GLib.markup_escape_text(
+                        os.path.basename(layer["path"]))))
+                percent.set_markup(
+                    '<span foreground="%s" size="small">%d%%</span>'
+                    % (color, layer["opacity"]))
+            layer = self.layers[self.layer_active]
+            self.layer_info.set_markup(
+                '<span foreground="#f0f0f0" size="small">layer %d: %dx%d,'
+                ' %s</span>' % (self.layer_active + 1,
+                                layer["pixbuf"].get_width(),
+                                layer["pixbuf"].get_height(),
+                                self.layer_offset_text()))
+            self.layer_move_button.set_active(self.layer_align)
+            self.layer_center_button.set_sensitive(layer["offset"] != (0, 0))
+            self.layer_remove_button.set_sensitive(self.layer_active > 0)
+        finally:
+            self.layer_syncing = False
+
+    def apply_layer_panel_visibility(self):
+        self.layer_frame.set_visible(self.layer_mode
+                                     and self.layer_panel_visible)
+        self.fit_layer_panel()
+
+    def fit_layer_panel(self, alloc=None):
+        """Size the row list to its content, capped at a share of the
+        window height and at the room the buttons leave (a long list
+        scrolls)."""
+        if not self.layer_frame.get_visible():
+            return
+        if alloc is None:
+            alloc = self.overlay.get_allocation()
+        if alloc.height < 2:
+            return  # not laid out yet; size-allocate calls back in
+        others = [child for child in self.layer_box.get_children()
+                  if child is not self.layer_scroll]
+        fixed = sum(child.get_preferred_height()[1] for child in others) \
+            + self.layer_box.get_spacing() * len(others) + 2 * 7 + 4
+        room = alloc.height - self.layer_frame.get_margin_top() - 8 - fixed
+        max_h = max(min(int(alloc.height * 0.45), room), 60)
+        w_nat = self.layer_grid.get_preferred_width()[1]
+        h_nat = self.layer_grid.get_preferred_height_for_width(w_nat)[1]
+        request = (w_nat + (14 if h_nat > max_h else 0), min(h_nat, max_h))
+        if self.fit_requested.get(self.layer_scroll) != request:
+            self.fit_requested[self.layer_scroll] = request
+            self.layer_scroll.set_size_request(*request)
+
+    def toggle_layer_panel(self):
+        if not self.layer_mode:
+            self.show_toast("no layers: Ctrl+L stacks images over this one")
+            return
+        self.layer_panel_visible = not self.layer_panel_visible
+        self.apply_layer_panel_visibility()
+
+    def on_layer_check(self, check, index):
+        if not self.layer_syncing:
+            self.set_layer_visible(index, check.get_active())
+
+    def on_layer_scale(self, scale, index):
+        if not self.layer_syncing:  # the slider's row is the one in use
+            self.set_layer_opacity(index, scale.get_value(), select=True)
+
+    def on_layer_pick(self, widget, event, index):
+        if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS:
+            self.select_layer(index)
+        return True
+
+    def select_layer(self, index):
+        """Make a layer the one the keys and buttons act on."""
+        index = max(0, min(index, len(self.layers) - 1))
+        if index == self.layer_active:
+            return
+        self.layer_active = index
+        self.layer_drag = None
+        self.sync_layer_panel()
+        self.update_title()       # the path and status readouts follow
+        self.update_mode_toast()
+
+    def set_layer_visible(self, index, visible):
+        layer = self.layers[index]
+        if layer["visible"] != bool(visible):
+            layer["visible"] = bool(visible)
+            self.refresh_layers()
+        self.sync_layer_panel()
+
+    def toggle_layer(self, index):
+        """Keys 1-9: one layer on/off (1 = the base at the bottom)."""
+        if index >= len(self.layers):
+            self.show_toast("there is no layer %d" % (index + 1))
+            return
+        layer = self.layers[index]
+        self.set_layer_visible(index, not layer["visible"])
+        self.show_toast("layer %d %s: %s" % (
+            index + 1, "on" if layer["visible"] else "off",
+            os.path.basename(layer["path"])))
+
+    def set_layer_opacity(self, index, opacity, select=False):
+        layer = self.layers[index]
+        opacity = max(0, min(100, int(round(opacity))))
+        if opacity != layer["opacity"]:
+            layer["opacity"] = opacity
+            self.refresh_layers()
+        if select:
+            self.select_layer(index)
+        self.sync_layer_panel()
+
+    def step_layer_opacity(self, direction):
+        """{ / }: the selected layer's opacity down/up to the next 10%."""
+        layer = self.layers[self.layer_active]
+        current = layer["opacity"]
+        if direction > 0:
+            target = min(100, (current // 10 + 1) * 10)
+        else:
+            target = max(0, (current + 9) // 10 * 10 - 10)
+        self.set_layer_opacity(self.layer_active, target)
+        note = ""
+        if not layer["visible"]:
+            note = "  (hidden)" if self.layer_active >= 9 \
+                else "  (hidden: %d shows it)" % (self.layer_active + 1)
+        self.show_toast("layer %d opacity %d%%%s"
+                        % (self.layer_active + 1, target, note))
+
+    def move_layer_to(self, index, offset):
+        layer = self.layers[index]
+        offset = (int(offset[0]), int(offset[1]))
+        if offset == layer["offset"]:
+            return
+        layer["offset"] = offset
+        self.refresh_layers()
+        self.sync_layer_panel()
+        self.update_mode_toast()  # the move toast reads the offset
+
+    def nudge_layer(self, dx, dy, fast):
+        """Arrows in the move mode: one image pixel (Shift: 10)."""
+        step = 10 if fast else 1
+        ox, oy = self.layers[self.layer_active]["offset"]
+        self.move_layer_to(self.layer_active,
+                           (ox + dx * step, oy + dy * step))
+
+    def center_layer(self):
+        """Back to the centered spot (offset 0, 0)."""
+        if not self.layer_mode:
+            return
+        self.move_layer_to(self.layer_active, (0, 0))
+        self.show_toast("layer %d centered" % (self.layer_active + 1))
+
+    def remove_layer(self):
+        """Take the selected layer out (the base stays: its annotations
+        are the ones on screen)."""
+        if not self.layer_mode:
+            return
+        index = self.layer_active
+        if index == 0:
+            self.show_toast("layer 1 is the base: open another image to"
+                            " replace it")
+            return
+        layer = self.layers.pop(index)
+        if len(self.layers) == 1:
+            self.leave_layer_mode()
+        else:
+            self.layer_active = min(index, len(self.layers) - 1)
+            self.build_layer_panel()
+            self.compose_view()
+            self.update_mode_toast()
+        self.show_toast("layer %d removed: %s"
+                        % (index + 1, os.path.basename(layer["path"])))
+
+    def set_layer_align(self, active):
+        """"a": the left button drags the selected layer and the arrows
+        nudge it instead of panning.  Measuring, drawing and the
+        selection end; zooming (keys, right-drag) keeps working."""
+        active = bool(active) and self.layer_mode
+        if active:
+            if self.ruler_active:
+                self.set_ruler_active(False)
+            if self.anno_tool is not None:
+                self.set_anno_tool(None)
+            if self.valid_selection() is not None:
+                self.clear_selection()
+                self.update_anno_overlay()
+        self.layer_align = active
+        self.layer_drag = None
+        self.set_viewport_cursor(self.tool_cursor())
+        self.sync_layer_panel()
+        self.update_mode_toast()
+
+    def drop_layer_align(self):
+        """End the move mode for another mode (whose caller then sets the
+        cursor and the mode toast)."""
+        if self.layer_align:
+            self.layer_align = False
+            self.layer_drag = None
+            self.sync_layer_panel()
+
+    def ask_add_layers(self):
+        """Layers > Add Layers (Ctrl+L): images to stack over the view
+        (Ctrl/Shift+click picks several)."""
+        if self.browser_active:
+            return
+        if self.stack_mode:
+            self.show_toast("layers need a single image, not a stack")
+            return
+        if self.pixbuf is None and self.animation is None:
+            return
+        dialog = Gtk.FileChooserDialog(title="Add Layers",
+                                       transient_for=self.window, modal=True,
+                                       action=Gtk.FileChooserAction.OPEN)
+        dialog.set_keep_above(True)  # stay over a fullscreen parent
+        dialog.set_select_multiple(True)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Add", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        current = self.layers[self.layer_active]["path"] if self.layer_mode \
+            else self.path
+        folder = os.path.dirname(os.path.abspath(current or ""))
+        if folder and os.path.isdir(folder):
+            dialog.set_current_folder(folder)
+        images = Gtk.FileFilter()
+        images.set_name("Images")
+        images.add_pixbuf_formats()
+        dialog.add_filter(images)
+        everything = Gtk.FileFilter()
+        everything.set_name("All files")
+        everything.add_pattern("*")
+        dialog.add_filter(everything)
+        response = dialog.run()
+        paths = dialog.get_filenames() \
+            if response == Gtk.ResponseType.OK else []
+        dialog.destroy()
+        self.restore_focus()
+        if not paths:
+            return
+        paths = sorted(paths, key=lambda p: natural_key(os.path.basename(p)))
+        decoded, error = self.decode_layers(
+            [{"path": path, "opacity": None, "offset": None}
+             for path in paths])
+        result = error or self.attach_layers(decoded)
+        if result != "OK":
+            self.show_toast(result)
+        elif len(paths) == 1:
+            self.show_toast("layer %d added: %s"
+                            % (len(self.layers), os.path.basename(paths[0])))
+        else:
+            self.show_toast("%d layers added" % len(paths))
+
+    def ask_save_png(self, title, name, pixbuf, meta=None):
+        """Save pixbuf as a PNG file picked in a dialog that starts next
+        to the image (home when that folder is read-only); meta = the
+        metadata lines to embed, as Ctrl+S would."""
+        dialog = Gtk.FileChooserDialog(title=title, transient_for=self.window,
+                                       modal=True,
+                                       action=Gtk.FileChooserAction.SAVE)
+        dialog.set_keep_above(True)  # stay over a fullscreen parent
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Save", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        dialog.set_do_overwrite_confirmation(True)
+        folder = os.path.dirname(os.path.abspath(self.path or ""))
+        if not os.path.isdir(folder) or not os.access(folder, os.W_OK):
+            folder = os.path.expanduser("~")
+        dialog.set_current_folder(folder)
+        dialog.set_current_name(name)
+        response = dialog.run()
+        path = dialog.get_filename()
+        dialog.destroy()
+        self.restore_focus()
+        if response != Gtk.ResponseType.OK or not path:
+            return
+        try:
+            pixbuf.savev(path, "png", [], [])
+            if meta:
+                write_png_metadata(path, "# flateyes annotations\n"
+                                   + "\n".join(meta) + "\n")
+        except GLib.Error as exc:
+            self.show_toast("save failed: %s" % exc.message)
+            return
+        except (OSError, ValueError) as exc:
+            self.show_toast("save failed: %s" % exc)
+            return
+        self.show_toast("saved %dx%d  %s" % (pixbuf.get_width(),
+                                             pixbuf.get_height(),
+                                             self.shorten_path(path)))
+
+    def save_view_as(self):
+        """File > Save View As (Ctrl+Shift+S): the Ctrl+C capture - the
+        view as shown, info overlays left out - into a PNG file."""
+        stem = os.path.splitext(os.path.basename(self.path or "view"))[0]
+        self.capture_view(lambda pixbuf: self.finish_save_view(pixbuf, stem))
+
+    def finish_save_view(self, pixbuf, stem):
+        if pixbuf is None:
+            self.show_toast("capture failed")
+            return
+        self.ask_save_png("Save View", stem + "_view.png", pixbuf)
+
+    def save_composite_as(self):
+        """Layers > Save Composite: the blend of the visible layers at
+        full resolution as a PNG.  The base's annotations, PPU, note and
+        legend go into it as metadata, moved to the composite's own
+        center, so flateyes opens it with them in place."""
+        if not self.layer_mode:
+            return
+        self.flush_layers()
+        cx, cy = self.levels[0]["center"]
+        stem = os.path.splitext(os.path.basename(self.path or "layers"))[0]
+        self.ask_save_png("Save Composite", stem + "_composite.png",
+                          self.pixbuf,
+                          self.serialize_annotations(shift=(-cx, -cy)))
 
     # -- legend overlay ------------------------------------------------------
 
@@ -2334,7 +3215,7 @@ class Viewer(object):
         hidden = []
         for widget in (self.help_label, self.status_label, self.path_label,
                        self.note_scroll, self.legend_frame, self.hint_image,
-                       self.snap_marker):
+                       self.snap_marker, self.layer_frame):
             if widget.get_visible():
                 widget.hide()
                 hidden.append(widget)
@@ -2371,8 +3252,12 @@ class Viewer(object):
 
     def copy_path_to_clipboard(self):
         """Ctrl+Shift+C: the viewed image's path as clipboard text
-        (stacks: the level on screen)."""
-        path = self.active_level()["path"] if self.stack_mode else self.path
+        (stacks: the level on screen, layers: the selected one)."""
+        if self.layer_mode:
+            path = self.layers[self.layer_active]["path"]
+        else:
+            path = self.active_level()["path"] if self.stack_mode \
+                else self.path
         if not path:
             return
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
@@ -2470,6 +3355,10 @@ class Viewer(object):
                 "Esc cancels)"
         elif self.anno_tool in ("box", "ellipse", "line"):
             text = self.draw_mode_desc() + "  (Esc ends)"
+        elif self.layer_align:
+            text = ("move layer %d, %s  (drag or arrows, Shift: 10 px;"
+                    " Esc ends)" % (self.layer_active + 1,
+                                    self.layer_offset_text()))
         else:
             text = None
         self.mode_toast = text
@@ -2591,6 +3480,7 @@ class Viewer(object):
     def on_overlay_allocate(self, widget, allocation):
         self.render_legend(allocation)
         self.fit_info_overlays(allocation)
+        self.fit_layer_panel(allocation)
 
     def on_overlay_query_tooltip(self, widget, x, y, keyboard_mode, tooltip):
         def hit(target):
@@ -2631,6 +3521,7 @@ class Viewer(object):
             self.draw_visible = True  # measuring needs its overlays back
         if active:
             self.clear_selection()
+            self.drop_layer_align()   # modes are exclusive
         self.ruler_active = active
         self.ruler_start = self.ruler_end = self.ruler_cursor = None
         self.ruler_axis = self.ruler_dir = None
@@ -3310,6 +4201,7 @@ class Viewer(object):
             if not self.draw_visible:
                 self.draw_visible = True  # drawing needs its overlays back
             self.clear_selection()
+            self.drop_layer_align()
         self.anno_tool = tool
         self.anno_start = self.anno_cursor = None
         del self.anno_path[:]
@@ -4430,6 +5322,9 @@ class Viewer(object):
         anno = self.annotations[pos]
         self.anno_selected = anno
         self.anno_edit_anchor = None
+        if self.layer_align:        # the arrows move one thing at a time
+            self.drop_layer_align()
+            self.set_viewport_cursor(self.tool_cursor())
         if not self.draw_visible:   # the markers must be visible
             self.draw_visible = True
         self.anno_rev += 1
@@ -4611,10 +5506,7 @@ class Viewer(object):
 
     def annotation_paths(self):
         """Sidecar and cache candidates for the current path's metadata."""
-        digest = hashlib.sha1(self.path.encode("utf-8")).hexdigest()
-        return (self.path + ".fe",
-                os.path.join(GLib.get_user_cache_dir(), "flateyes",
-                             digest + ".fe"))
+        return metadata_paths(self.path)
 
     @staticmethod
     def serialize_anno(anno):
@@ -4679,19 +5571,34 @@ class Viewer(object):
                 % (anno["kind"], anno["a"][0], anno["a"][1],
                    anno["b"][0], anno["b"][1], color, fill, extra))
 
-    def serialize_annotations(self):
-        """Metadata lines shared by the sidecar file and the PNG chunk."""
-        lines = []
+    def serialize_annotations(self, shift=None):
+        """Metadata lines shared by the sidecar file and the PNG chunk.
+        shift (dx, dy) moves the annotations' world coordinates - for a
+        composite export, whose center is not the base image's."""
         # The PPU used for this file is part of its metadata, so measurements
         # read the same on the next open.  Stacks take ppu from the manifest.
-        if self.ppu and not self.stack_mode:
-            lines.append("ppu=%.10g" % self.ppu)
-            lines.append("unit=%s" % self.unit)
-        if self.note:
-            lines.append("note=%s" % self.escape_meta(self.note))
+        return self.metadata_lines(None if self.stack_mode else self.ppu,
+                                   self.unit, self.note, self.legend_entries,
+                                   self.annotations, shift)
+
+    @classmethod
+    def metadata_lines(cls, ppu, unit, note, legend_entries, annos,
+                       shift=None):
+        """The single writer of the metadata text (serialize_annotations
+        for the window, export_composite without one)."""
+        lines = []
+        if ppu:
+            lines.append("ppu=%.10g" % ppu)
+            lines.append("unit=%s" % unit)
+        if note:
+            lines.append("note=%s" % cls.escape_meta(note))
         lines.extend("legend=%s" % serialize_legend_entry(entry)
-                     for entry in self.legend_entries or [])
-        lines.extend(self.serialize_anno(anno) for anno in self.annotations)
+                     for entry in legend_entries or [])
+        for anno in annos:
+            if shift is not None:
+                anno = dict(anno)  # shift_annotation rebinds, never mutates
+                cls.shift_annotation(anno, shift[0], shift[1])
+            lines.append(cls.serialize_anno(anno))
         return lines
 
     @staticmethod
@@ -4765,53 +5672,22 @@ class Viewer(object):
         self.embedded_meta = False
         if self.pixbuf is None:
             return  # animations cannot be annotated
-        lines = None
-        if self.is_png:
-            embedded = read_png_metadata(self.path)
-            self.embedded_meta = embedded is not None
-            if embedded is not None:
-                lines = embedded.splitlines()
-        # For PNGs the embedded chunk is authoritative; the sidecar below
-        # only catches files annotated by older builds (Ctrl+S migrates
-        # them into the PNG).  Every other format saves there on Ctrl+S.
-        if lines is None:
-            for meta_path in self.annotation_paths():
-                try:
-                    with open(meta_path, "r", encoding="utf-8") as handle:
-                        lines = handle.read().splitlines()
-                    break  # first readable source wins
-                except OSError:
-                    continue
-        ppu_restored = False
-        legend_restored = []
-        for raw in lines or []:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            key, sep, value = line.partition("=")
-            if not sep:
-                continue
-            try:
-                if key == "ppu":
-                    if not self.stack_mode and float(value) > 0:
-                        self.ppu = float(value)
-                        ppu_restored = True
-                elif key == "unit":
-                    if not self.stack_mode and value.strip():
-                        self.unit = value.strip()
-                elif key == "note":
-                    text = self.unescape_meta(value)
-                    if text.strip():
-                        self.note = text.strip()
-                elif key == "legend":
-                    entry, error = parse_legend_entry(value)
-                    if entry is not None:
-                        legend_restored.append(entry)
-                elif key in ("box", "ellipse", "line", "path", "polygon",
-                             "ruler", "text"):
-                    self.attach_annotation(self.parse_anno_line(key, value))
-            except ValueError:
-                continue  # skip malformed lines
+        # For PNGs the embedded chunk is authoritative; the sidecar only
+        # catches files annotated by older builds (Ctrl+S migrates them
+        # into the PNG).  Every other format saves there on Ctrl+S.
+        lines, self.embedded_meta = saved_metadata(self.path,
+                                                   self.annotation_paths())
+        meta = self.parse_metadata(lines)
+        ppu_restored = meta["ppu"] is not None and not self.stack_mode
+        if ppu_restored:
+            self.ppu = meta["ppu"]
+        if meta["unit"] is not None and not self.stack_mode:
+            self.unit = meta["unit"]
+        if meta["note"] is not None:
+            self.note = meta["note"]
+        for anno in meta["annos"]:
+            self.attach_annotation(anno)
+        legend_restored = meta["legend"]
         if legend_restored:
             self.legend_entries = legend_restored
         # Restored annotations enter the undo stack as adds, so "u"
@@ -4836,6 +5712,42 @@ class Viewer(object):
             self.anno_rev += 1
             self.update_anno_overlay()
             self.show_toast(", ".join(parts) + " restored")
+
+    @classmethod
+    def parse_metadata(cls, lines):
+        """The single reader of the metadata text: {ppu, unit, note,
+        legend, annos} - None/[] where absent, the last valid line of a
+        kind wins, malformed lines are skipped."""
+        meta = {"ppu": None, "unit": None, "note": None, "legend": [],
+                "annos": []}
+        for raw in lines or []:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            try:
+                if key == "ppu":
+                    if float(value) > 0:
+                        meta["ppu"] = float(value)
+                elif key == "unit":
+                    if value.strip():
+                        meta["unit"] = value.strip()
+                elif key == "note":
+                    text = cls.unescape_meta(value)
+                    if text.strip():
+                        meta["note"] = text.strip()
+                elif key == "legend":
+                    entry, error = parse_legend_entry(value)
+                    if entry is not None:
+                        meta["legend"].append(entry)
+                elif key in ("box", "ellipse", "line", "path", "polygon",
+                             "ruler", "text"):
+                    meta["annos"].append(cls.parse_anno_line(key, value))
+            except ValueError:
+                continue  # skip malformed lines
+        return meta
 
     @staticmethod
     def escape_meta(text):
@@ -5509,6 +6421,10 @@ class Viewer(object):
         stack = lambda: image() and self.stack_mode       # noqa: E731
         picked = lambda: image() and self.valid_selection() is not None
         drawn = lambda: image() and bool(self.annotations)  # noqa: E731
+        single = lambda: flat() and not self.layer_mode    # noqa: E731
+        layered = lambda: image() and self.layer_mode      # noqa: E731
+        stackable = lambda: flat() and (                    # noqa: E731
+            self.pixbuf is not None or self.animation is not None)
         spec = (
             ("_File", (
                 ("_Open...", "<Control>o", None, None),
@@ -5518,11 +6434,15 @@ class Viewer(object):
                      or self.animation is not None)),
                 ("Pa_rent Folder", "BackSpace", None,
                  lambda: self.browser_active),
+                ("_Compare Selected", "c", None,
+                 lambda: self.browser_active
+                 and len(self.browser_picked()) >= 2),
                 None,
-                ("_Previous Image", "comma", None, flat),
-                ("_Next Image", "period", None, flat),
+                ("_Previous Image", "comma", None, single),
+                ("_Next Image", "period", None, single),
                 None,
                 ("_Save Annotations", "<Control>s", None, image),
+                ("Save _View As...", "<Control><Shift>s", None, image),
                 None,
                 ("_Quit", "q", None, None),
             )),
@@ -5551,7 +6471,8 @@ class Viewer(object):
                  lambda: self.help_visible, image),
                 ("A_ll Overlays", "Tab",
                  lambda: self.draw_visible or self.help_visible
-                 or self.meta_visible, image),
+                 or self.meta_visible
+                 or (self.layer_mode and self.layer_panel_visible), image),
                 ("_Highlight Shapes", "h",
                  lambda: self.anno_highlight, image),
                 None,
@@ -5568,6 +6489,29 @@ class Viewer(object):
                 None,
                 ("_Note...", "n", None, image),
                 ("Set _PPU...", "p", None, flat),
+            )),
+            ("_Layers", (
+                ("_Add Layers...", "<Control>l", None, stackable),
+                ("Layer _Panel", "l",
+                 lambda: self.layer_mode and self.layer_panel_visible,
+                 layered),
+                None,
+                ("Select _Upper Layer", "bracketright", None, layered),
+                ("Select _Lower Layer", "bracketleft", None, layered),
+                ("_Increase Opacity", "braceright", None, layered),
+                ("_Decrease Opacity", "braceleft", None, layered),
+                None,
+                ("_Move Layer", "a", lambda: self.layer_align, layered),
+                ("_Center Layer", None, None,
+                 lambda: layered()
+                 and self.layers[self.layer_active]["offset"] != (0, 0),
+                 self.center_layer),
+                ("_Remove Layer", None, None,
+                 lambda: layered() and self.layer_active > 0,
+                 self.remove_layer),
+                None,
+                ("Save C_omposite...", None, None, layered,
+                 self.save_composite_as),
             )),
             ("_Help", (
                 ("_Keyboard Shortcuts...", None, None, None,
@@ -5722,6 +6666,16 @@ class Viewer(object):
             ("p", "pixels per unit for the ruler"),
             ("Esc", "leave the selection, ruler or drawing mode"),
         )),
+        ("Layers (comparing images)", (
+            ("Ctrl+L", "stack images over the one on screen  (browser:"
+                       " Ctrl+click several, then c)"),
+            ("l", "layer panel on / off"),
+            ("1 - 9", "layer on / off  (1 = the base at the bottom)"),
+            ("[ / ]", "select the layer below / above"),
+            ("{ / }", "opacity of the selected layer -/+ 10%"),
+            ("a", "move the selected layer: drag, or arrows"
+                  " (Shift: 10 px)"),
+        )),
         ("Editing annotations", (
             ("s / Shift+S", "select, newest first / backwards"),
             ("arrows,  Shift+arrows", "move the selection by 1 / 10 px"),
@@ -5732,6 +6686,7 @@ class Viewer(object):
         ("File and clipboard", (
             ("Ctrl+S", "save annotations  (PNG: embedded; else .fe sidecar)"),
             ("Ctrl+C", "copy the view as an image"),
+            ("Ctrl+Shift+S", "save the view as a PNG file"),
             ("Ctrl+Shift+C", "copy the image path"),
             ("F1", "about"),
             ("q", "quit"),
@@ -6128,6 +7083,8 @@ class Viewer(object):
                 self.toggle_fullscreen()
             elif key in ("o", "O") and ctrl:
                 self.ask_open_file()  # Ctrl+O
+            elif key in ("c", "C") and not ctrl:
+                self.compare_selected()  # the picked images as layers
             else:
                 return False  # arrows/Enter/typeahead: the icon view's
             return True
@@ -6164,6 +7121,8 @@ class Viewer(object):
                 self.update_anno_overlay()
             elif self.anno_tool is not None:
                 self.set_anno_tool(None)
+            elif self.layer_align:
+                self.set_layer_align(False)
             # deliberately NOT a way back to the browser: an Esc reflex
             # with nothing left to cancel must never switch screens ("b")
         elif key in ("r", "R"):
@@ -6193,10 +7152,31 @@ class Viewer(object):
                 and ctrl:
             self.copy_view_to_clipboard()  # Ctrl+C
         elif key in ("s", "S") \
+                and ctrl \
+                and shift:
+            self.save_view_as()      # Ctrl+Shift+S
+        elif key in ("s", "S") \
                 and ctrl:
             self.save_annotations()  # Ctrl+S
         elif key in ("o", "O") and ctrl:
             self.ask_open_file()     # Ctrl+O
+        elif key in ("l", "L") and ctrl:
+            self.ask_add_layers()    # Ctrl+L
+        elif key in ("l", "L"):
+            self.toggle_layer_panel()
+        elif key in ("a", "A") and not ctrl:  # move the selected layer
+            if self.layer_mode:
+                self.set_layer_align(not self.layer_align)
+            else:
+                self.show_toast("no layers: Ctrl+L stacks images over"
+                                " this one")
+        elif self.layer_mode and len(key) in (1, 4) \
+                and key[-1] in "123456789" \
+                and (len(key) == 1 or key.startswith("KP_")):
+            self.toggle_layer(int(key[-1]) - 1)   # 1-9, keypad too
+        elif key in ("braceleft", "braceright"):
+            if self.layer_mode:
+                self.step_layer_opacity(1 if key == "braceright" else -1)
         elif key in ("s", "S"):      # plain s: cycle-select annotations
             self.cycle_selection(
                 -1 if shift else 1)
@@ -6211,6 +7191,13 @@ class Viewer(object):
                 key.endswith("Right") - key.endswith("Left"),
                 key.endswith("Down") - key.endswith("Up"),
                 bool(shift))
+        elif key in ("Left", "Right", "Up", "Down",
+                     "KP_Left", "KP_Right", "KP_Up", "KP_Down") \
+                and self.layer_align:
+            # the move mode: the arrows nudge the selected layer
+            self.nudge_layer(key.endswith("Right") - key.endswith("Left"),
+                             key.endswith("Down") - key.endswith("Up"),
+                             bool(shift))
         elif key in ("p", "P"):
             if self.stack_mode:  # the manifest is authoritative for stacks
                 self.show_toast("PPU from stack manifest: %s px/%s"
@@ -6236,12 +7223,19 @@ class Viewer(object):
         elif key in ("period", "greater"):
             self.browse_folder(1)
         elif key in ("bracketright", "bracketleft"):
-            # jump to 100% of the neighbouring magnification level
+            step = 1 if key == "bracketright" else -1
             if self.stack_mode:
-                step = 1 if key == "bracketright" else -1
+                # jump to 100% of the neighbouring magnification level
                 target = min(max(self.level_index + step, 0),
                              len(self.levels) - 1)
                 self.set_view_scale(self.levels[target]["ppu"])
+            elif self.layer_mode:  # the layer above / below
+                self.select_layer(self.layer_active + step)
+                layer = self.layers[self.layer_active]
+                self.show_toast("layer %d/%d: %s%s" % (
+                    self.layer_active + 1, len(self.layers),
+                    os.path.basename(layer["path"]),
+                    "" if layer["visible"] else "  (hidden)"))
         elif key in ("h", "H"):  # emphasize the drawn shapes
             self.anno_highlight = not self.anno_highlight
             if self.anno_highlight and not self.draw_visible:
@@ -6261,9 +7255,13 @@ class Viewer(object):
                 self.update_hint_overlay()
         elif key == "Tab":  # every overlay: drawings, info and the toast
             visible = self.draw_visible or self.help_visible \
-                or self.meta_visible
+                or self.meta_visible \
+                or (self.layer_mode and self.layer_panel_visible)
             self.draw_visible = self.meta_visible = self.help_visible \
                 = not visible
+            if self.layer_mode:  # the layer panel goes along
+                self.layer_panel_visible = not visible
+                self.apply_layer_panel_visibility()
             self.apply_help_visibility()
             self.apply_legend_visibility()
             self.update_view_overlays()
@@ -6317,6 +7315,12 @@ class Viewer(object):
             return True
         if event.type != Gdk.EventType.BUTTON_PRESS:
             return False
+        if self.layer_align and event.button == 1 \
+                and self.zoom_drag is None:
+            # the move mode: the drag carries the selected layer
+            self.layer_drag = (event.x_root, event.y_root,
+                               self.layers[self.layer_active]["offset"])
+            return True
         if not self.tool_click(event):
             if event.button == 3:
                 return self.start_zoom_drag(event)
@@ -6336,6 +7340,14 @@ class Viewer(object):
         if self.zoom_drag is not None:
             self.zoom_end = self.event_to_view(event)
             self.update_zoom_box()
+            return True
+        if self.layer_drag is not None:
+            # whole image pixels: the pointer's travel at the zoom shown
+            x0, y0, (ox, oy) = self.layer_drag
+            scale = self.scale_shown or 1.0
+            self.move_layer_to(self.layer_active,
+                               (ox + int(round((event.x_root - x0) / scale)),
+                                oy + int(round((event.y_root - y0) / scale))))
             return True
         if self.drag_origin is not None:
             x0, y0, h0, v0 = self.drag_origin
@@ -6379,6 +7391,9 @@ class Viewer(object):
     def on_button_release(self, widget, event):
         if event.button == 3 and self.zoom_drag is not None:
             self.finish_zoom_drag(self.event_to_view(event))
+            return True
+        if event.button == 1 and self.layer_drag is not None:
+            self.layer_drag = None  # the layer stays where it was dropped
             return True
         if not self.tool_click(event) or self.drag_origin is None:
             return False
@@ -6537,6 +7552,8 @@ class Viewer(object):
         """Cursor for the active tool, or None for the default pointer."""
         if self.ruler_active:
             return "crosshair"
+        if self.layer_align:
+            return "move"
         return {"box": "cell", "ellipse": "cell", "line": "cell",
                 "path": "cell", "polygon": "cell",
                 "text": "text"}.get(self.anno_tool)
@@ -6551,6 +7568,7 @@ class Viewer(object):
             cursor = Gdk.Cursor.new_from_name(display, name)
             if cursor is None:  # theme without named cursors
                 fallback = {"grabbing": Gdk.CursorType.FLEUR,
+                            "move": Gdk.CursorType.FLEUR,
                             "crosshair": Gdk.CursorType.CROSSHAIR,
                             "cell": Gdk.CursorType.PLUS,
                             "text": Gdk.CursorType.XTERM}[name]
@@ -6589,13 +7607,17 @@ class Viewer(object):
                 if not chunk:
                     break
                 data += chunk
-            line = data.decode("utf-8", "replace").strip()
+            # only the line break goes: inline levels and layers send an
+            # empty first field, and a full strip() would eat its tab and
+            # take the first level=/layer= field for the path
+            line = data.decode("utf-8", "replace").strip("\r\n")
             fields = line.split("\t")
             path = fields[0].strip()
             legend = ppu = unit = note = None
             legend_entries = None
             stack = False
             inline = []   # ppu=/center= after a level= bind to that level
+            layers = []   # opacity=/offset= after a layer= bind to it
             annos = []    # annotations to draw once the image is open
             bad = None
             for field in fields[1:]:
@@ -6635,6 +7657,31 @@ class Viewer(object):
                             bad = "ERR bad center: %s" % value
                 elif key == "unit":
                     unit = value or None
+                elif key == "layer":
+                    layers.append({"path": value, "opacity": None,
+                                   "offset": None})
+                elif key == "opacity":
+                    try:
+                        parsed = int(round(float(value)))
+                    except ValueError:
+                        parsed = -1
+                    if not layers:
+                        bad = "ERR opacity without layer"
+                    elif not 0 <= parsed <= 100:
+                        bad = "ERR bad opacity: %s" % value
+                    else:
+                        layers[-1]["opacity"] = parsed
+                elif key == "offset":
+                    try:
+                        x, y = [int(v) for v in value.split(",")]
+                    except ValueError:
+                        x = y = None
+                    if not layers:
+                        bad = "ERR offset without layer"
+                    elif x is None:
+                        bad = "ERR bad offset: %s" % value
+                    else:
+                        layers[-1]["offset"] = (x, y)
                 elif key == "stack":
                     stack = value not in ("", "0")
                 elif key == "note":
@@ -6648,6 +7695,11 @@ class Viewer(object):
                 # unknown keys are ignored for forward compatibility
             if bad:
                 reply = bad
+            elif layers:
+                reply = self.open_request(layers[0]["path"], legend, ppu,
+                                          unit, annos=annos, note=note,
+                                          legend_entries=legend_entries,
+                                          layers=layers)
             elif inline:
                 reply = self.open_request(inline[0]["path"], legend, None,
                                           unit, True, inline, annos, note,
@@ -6680,6 +7732,10 @@ def usage(stream):
         "       %s [-l LEGEND_FILE] [-u UNIT] [DRAW...] -s STACK_FILE\n"
         "       %s [-l LEGEND_FILE] [-u UNIT] [DRAW...] --level IMG -p PPU\n"
         "                 [--center X,Y] [--level IMG -p PPU ...]\n"
+        "       %s [-l LEGEND_FILE] [-p PPU] [-u UNIT] [DRAW...] -c\n"
+        "                 IMAGE_FILE [--opacity PCT] [--offset X,Y]\n"
+        "                 IMAGE_FILE [--opacity PCT] [--offset X,Y] ...\n"
+        "                 [--composite OUT.png]\n"
         "\n"
         "Opens IMAGE_FILE in a viewer window on $DISPLAY.  If a viewer is\n"
         "already running on that display, the image replaces the one in the\n"
@@ -6723,6 +7779,29 @@ def usage(stream):
         "                            command line (no stack file needed)\n"
         "  --center X,Y              center offset in units of the last\n"
         "                            --level, for misaligned captures\n"
+        "  -c, --compare             stack the IMAGE_FILEs (two or more) as\n"
+        "                            layers of one view to compare them,\n"
+        "                            the first at the bottom: the base,\n"
+        "                            whose annotations, PPU and metadata\n"
+        "                            are the ones shown (-l, -p, DRAW and\n"
+        "                            Ctrl+S apply to it).  Layers center\n"
+        "                            on the base; a larger canvas holds\n"
+        "                            whatever sticks out\n"
+        "  --opacity PCT             opacity 0-100 of the IMAGE_FILE right\n"
+        "                            before it (default: an even blend -\n"
+        "                            100, 50, 33, 25 ... from the bottom)\n"
+        "  --offset X,Y              shift the IMAGE_FILE right before it\n"
+        "                            by whole pixels off the centered spot\n"
+        "                            (x right, y down)\n"
+        "  --composite OUT.png       with -c: write the blend of the layers\n"
+        "                            to OUT.png and exit, no window (no X\n"
+        "                            display needed) - what Layers > Save\n"
+        "                            Composite saves: full resolution, the\n"
+        "                            base's annotations, PPU, note and text\n"
+        "                            legend (plus -p/-u/--note/-l/DRAW)\n"
+        "                            embedded at their spots on it.  To\n"
+        "                            draw them into the pixels, run\n"
+        "                            fe_embed.py --export on the result\n"
         "\n"
         "DRAW options add annotations onto the opened image, on top of\n"
         "its saved ones; they behave like hand-drawn shapes (select,\n"
@@ -6818,8 +7897,18 @@ def usage(stream):
         "        Delete/BackSpace removes it, Esc deselects,\n"
         "      u/y undo/redo annotations (u also deletes, newest first),\n"
         "      Ctrl+C copy the visible view (info hidden) to the clipboard,\n"
+        "      Ctrl+Shift+S save that view as a PNG file instead,\n"
         "      Ctrl+Shift+C copy the image file path as text (stacks:\n"
-        "             the level shown),\n"
+        "             the level shown, layers: the selected one),\n"
+        "      Ctrl+L stack more images over the view as layers (in the\n"
+        "             thumbnail browser: Ctrl+click several, then c),\n"
+        "        then: l layer panel on/off (a row per layer - on/off\n"
+        "          box, name to select it, opacity slider - and buttons\n"
+        "          to move, center or remove the selected layer, add\n"
+        "          more, copy or save the view and save the composite),\n"
+        "          1-9 layer on/off, [/] select the layer below/above,\n"
+        "          {/} its opacity -/+10%%, a move mode: drag it, or\n"
+        "          arrows by 1 px (Shift: 10 px), Esc ends,\n"
         "      Ctrl+S save the annotations, PPU and legend (no autosave):\n"
         "             embedded into a PNG image itself, to a .fe\n"
         "             sidecar file for other formats; browsing to\n"
@@ -6827,22 +7916,25 @@ def usage(stream):
         "      F1 About,\n"
         "      q quit - with unsaved annotations (the title shows\n"
         "        *name) a dialog asks to save/discard/cancel first\n"
-        % (APP, APP, APP,
+        % (APP, APP, APP, APP,
            "/".join(name for name, _ in Viewer.PALETTE)))
 
 
 def parse_args(args):
     """Returns (path, legend, ppu, unit, is_stack, levels, annos, note,
-    legend_entries, multi) or an exit code.
+    legend_entries, multi, layers, composite) or an exit code.
 
     path is None when inline levels are given; is_stack marks a manifest.
+    layers (-c) lists {path, opacity, offset} bottom first, path = the
+    first one's; else None.  composite is the --composite output file.
     """
-    legend = ppu = unit = stack_file = note = None
+    legend = ppu = unit = stack_file = note = composite = None
     json_ppu = json_unit = json_note = json_legend = None
-    multi = False
+    multi = compare = False
     levels = []
     annos = []
     paths = []
+    specs = []    # per positional image: --opacity/--offset bind to it
     i = 0
     while i < len(args):
         arg = args[i]
@@ -6852,10 +7944,13 @@ def parse_args(args):
             return 0
         elif arg in ("-m", "--multi"):
             multi = True
+        elif arg in ("-c", "--compare"):
+            compare = True
         elif arg in ("-l", "--legend", "-p", "--ppu", "-u", "--unit",
                      "-s", "--stack", "--level", "--center",
                      "--box", "--ellipse", "--line", "--path", "--polygon",
-                     "--ruler", "--text", "--note", "--json"):
+                     "--ruler", "--text", "--note", "--json",
+                     "--opacity", "--offset", "--composite"):
             i += 1
             if i == len(args):
                 sys.stderr.write("%s: %s requires an argument\n" % (APP, arg))
@@ -6865,7 +7960,8 @@ def parse_args(args):
                              "--level=", "--center=", "--box=",
                              "--ellipse=", "--line=", "--path=",
                              "--polygon=", "--ruler=", "--text=",
-                             "--note=", "--json=")):
+                             "--note=", "--json=", "--opacity=",
+                             "--offset=", "--composite=")):
             arg, took_value = arg.split("=", 1)
         elif arg.startswith("-") and arg != "-":
             sys.stderr.write("%s: unknown option: %s\n" % (APP, arg))
@@ -6873,8 +7969,37 @@ def parse_args(args):
             return 2
         else:
             paths.append(arg)
+            specs.append({"path": arg, "opacity": None, "offset": None})
         if took_value is not None:
-            if arg in ("-l", "--legend"):
+            if arg in ("--opacity", "--offset") and not specs:
+                sys.stderr.write("%s: %s before any image\n" % (APP, arg))
+                return 2
+            if arg == "--opacity":
+                try:
+                    value = float(took_value)
+                except ValueError:
+                    value = -1
+                if not 0 <= value <= 100:
+                    sys.stderr.write("%s: --opacity expects 0-100, got: %s\n"
+                                     % (APP, took_value))
+                    return 2
+                specs[-1]["opacity"] = int(round(value))
+            elif arg == "--offset":
+                try:
+                    x, y = [int(v) for v in took_value.split(",")]
+                except ValueError:
+                    sys.stderr.write("%s: --offset expects X,Y in whole "
+                                     "pixels, got: %s\n" % (APP, took_value))
+                    return 2
+                specs[-1]["offset"] = (x, y)
+            elif arg == "--composite":
+                if not took_value.lower().endswith(".png"):
+                    sys.stderr.write("%s: --composite writes a PNG: give a "
+                                     ".png name, got: %s\n"
+                                     % (APP, took_value))
+                    return 2
+                composite = took_value
+            elif arg in ("-l", "--legend"):
                 legend = took_value
             elif arg in ("-p", "--ppu"):
                 try:
@@ -6951,6 +8076,22 @@ def parse_args(args):
         unit = json_unit
     if note is None and json_note is not None:
         note = json_note.replace("\t", " ")  # request protocol safety
+    if compare:
+        if stack_file is not None or levels:
+            sys.stderr.write("%s: -c compares plain images; it does not "
+                             "combine with -s/--level\n" % APP)
+            return 2
+        if len(paths) < 2:
+            sys.stderr.write("%s: -c needs two or more images\n" % APP)
+            return 2
+        return (paths[0], legend, ppu, unit, False, None, annos, note,
+                json_legend, multi, specs, composite)
+    if composite is not None or any(
+            spec["opacity"] is not None or spec["offset"] is not None
+            for spec in specs):
+        sys.stderr.write("%s: --opacity/--offset/--composite need -c "
+                         "(--compare)\n" % APP)
+        return 2
     sources = (1 if paths else 0) + (1 if stack_file else 0) \
         + (1 if levels else 0)
     if sources > 1 or len(paths) > 1:
@@ -6969,12 +8110,12 @@ def parse_args(args):
                                  % (APP, meta["path"]))
                 return 2
         return (None, legend, None, unit, False, levels, annos, note,
-                json_legend, multi)
+                json_legend, multi, None, None)
     if stack_file is not None:
         return (stack_file, legend, ppu, unit, True, None, annos, note,
-                json_legend, multi)
+                json_legend, multi, None, None)
     return (paths[0], legend, ppu, unit, False, None, annos, note,
-            json_legend, multi)
+            json_legend, multi, None, None)
 
 
 def main(argv):
@@ -6982,9 +8123,17 @@ def main(argv):
     if isinstance(parsed, int):
         return parsed
     path, legend, ppu, unit, stack, levels, annos, note, legend_entries, \
-        multi = parsed
+        multi, layers, composite = parsed
 
-    if levels is not None:
+    if layers is not None:
+        for spec in layers:
+            spec["path"] = os.path.abspath(spec["path"])
+            if not os.path.isfile(spec["path"]):
+                sys.stderr.write("%s: no such file: %s\n"
+                                 % (APP, spec["path"]))
+                return 1
+        path = layers[0]["path"]
+    elif levels is not None:
         for meta in levels:
             meta["path"] = os.path.abspath(meta["path"])
             if not os.path.isfile(meta["path"]):
@@ -7011,6 +8160,18 @@ def main(argv):
             sys.stderr.write("%s: no such file: %s\n" % (APP, legend))
             return 1
 
+    if composite is not None:  # write the file and exit: no window
+        composite = os.path.abspath(composite)
+        for spec in layers:
+            if os.path.exists(composite) \
+                    and os.path.samefile(composite, spec["path"]):
+                sys.stderr.write("%s: --composite would overwrite an input "
+                                 "image: %s\n" % (APP, composite))
+                return 2
+        import_pixbuf()
+        return export_composite(layers, composite, ppu, unit, note, legend,
+                                legend_entries, annos)
+
     display = os.environ.get("DISPLAY")
     if not display:
         sys.stderr.write("%s: DISPLAY is not set\n" % APP)
@@ -7019,7 +8180,8 @@ def main(argv):
     server = None
     if not multi:  # --multi: independent window, no instance socket at all
         addr = socket_address(display)
-        fields = [path if levels is None else ""]
+        # inline levels and layers travel as fields of their own
+        fields = [path if levels is None and layers is None else ""]
         if legend is not None:
             fields.append("legend=%s" % legend)
         if legend_entries:
@@ -7038,6 +8200,13 @@ def main(argv):
                 fields.append("ppu=%.10g" % meta["ppu"])
                 if meta["center"] != (0.0, 0.0):
                     fields.append("center=%.10g,%.10g" % meta["center"])
+        if layers is not None:
+            for spec in layers:
+                fields.append("layer=%s" % spec["path"])
+                if spec["opacity"] is not None:
+                    fields.append("opacity=%d" % spec["opacity"])
+                if spec["offset"] is not None:
+                    fields.append("offset=%d,%d" % spec["offset"])
         # annotations travel as the same key=value lines Ctrl+S would write
         fields.extend(Viewer.serialize_anno(anno) for anno in annos)
         if note is not None:
@@ -7062,7 +8231,8 @@ def main(argv):
 
     import_gtk()
     Viewer(server, path if levels is None else levels[0]["path"],
-           legend, ppu, unit, stack, levels, annos, note, legend_entries)
+           legend, ppu, unit, stack, levels, annos, note, legend_entries,
+           layers)
     Gtk.main()
     return 0
 
