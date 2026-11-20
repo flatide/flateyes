@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.24.1"
+VERSION = "1.25.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -836,6 +836,220 @@ def compose_layers(layers, spots, bounds):
     return dest
 
 
+# Layer diff ("x"): which pixels of two layers differ where they sit now.
+# The targets have no numpy, so a whole scanline is one big integer and
+# the XOR / per-byte lane arithmetic runs in C: a 4000x3000 pair whose
+# every row differs takes ~0.35 s (a bit more with a tolerance), equal
+# rows cost a plain bytes compare (~40 ms for a few scattered defects).
+
+DIFF_TOLERANCE_MAX = 64   # per channel, 0-255 levels; 0 = exact
+DIFF_BLOCK = 16           # px: differences about this close form one region
+DIFF_REGIONS_MAX = 500    # beyond, the regions merge on a coarser grid
+DIFF_TINT = (0xFF, 0x00, 0xFF)   # magenta: rare in captures, loud on gray
+DIFF_TINT_ALPHA = 0x80     # half: the pixels show through
+
+_DIFF_ANY = bytes([0] + [0xFF] * 255)              # nonzero byte -> 0xFF
+_DIFF_ALPHA = bytes([0] + [DIFF_TINT_ALPHA] * 255)  # nonzero -> the tint's
+
+
+def _diff_lanes(row):
+    """Each byte of row in the low half of its own 16-bit lane."""
+    lanes = bytearray(len(row) * 2)
+    lanes[1::2] = row
+    return int.from_bytes(lanes, "big")
+
+
+def diff_tol_consts(nbytes, tolerance):
+    """The lane constants diff_row needs for rows of nbytes."""
+    def lanes(value):
+        return int.from_bytes(value.to_bytes(2, "big") * nbytes, "big")
+    return lanes(256), lanes(255 - tolerance), lanes(767 - tolerance), \
+        lanes(512)
+
+
+def diff_row(ra, rb, n, tol_consts=None):
+    """One byte per pixel of two scanlines (n bytes a pixel, the same
+    layout): 0xFF where they differ - in any byte, or with tol_consts
+    (diff_tol_consts) by more than the tolerance in some byte - else 0."""
+    if tol_consts is None:
+        x = int.from_bytes(ra, "big") ^ int.from_bytes(rb, "big")
+        lane = 1
+    else:
+        # 16-bit lanes: v = a - b + 256 never borrows across lanes, and
+        # bit 9 of v + 255 - tol / 767 - tol - v flags a - b > tol /
+        # b - a > tol
+        ones, up, down, bit = tol_consts
+        v = (_diff_lanes(ra) | ones) - _diff_lanes(rb)
+        x = ((v + up) | (down - v)) & bit
+        lane = 2
+    # fold each pixel's lanes into its last one
+    if n == 4:
+        x |= x >> 16 * lane
+        x |= x >> 8 * lane
+    else:
+        x |= x >> 8 * lane
+        x |= x >> 8 * lane
+    return x.to_bytes(len(ra) * lane, "big")[
+        (n - 1) * lane::n * lane].translate(_DIFF_ANY)
+
+
+def _diff_blocks(flags, block):
+    """A row of diff_row flags folded per block of pixels: an int whose
+    bytes (one per block) are nonzero where the block holds any."""
+    pad = -len(flags) % block
+    x = int.from_bytes(flags + bytes(pad), "big")
+    shift = 8
+    while shift < 8 * block:
+        x |= x >> shift
+        shift *= 2
+    return int.from_bytes(
+        x.to_bytes(len(flags) + pad, "big")[block - 1::block], "big")
+
+
+def _diff_clusters(cells):
+    """Groups of 8-connected grid cells: [(cx0, cy0, cx1, cy1)]."""
+    left = set(cells)
+    out = []
+    while left:
+        seed = left.pop()
+        stack = [seed]
+        cx0 = cx1 = seed[0]
+        cy0 = cy1 = seed[1]
+        while stack:
+            cx, cy = stack.pop()
+            for nx in (cx - 1, cx, cx + 1):
+                for ny in (cy - 1, cy, cy + 1):
+                    if (nx, ny) in left:
+                        left.discard((nx, ny))
+                        stack.append((nx, ny))
+                        cx0, cx1 = min(cx0, nx), max(cx1, nx)
+                        cy0, cy1 = min(cy0, ny), max(cy1, ny)
+        out.append((cx0, cy0, cx1, cy1))
+    return out
+
+
+def diff_regions(rows, w, h, block=DIFF_BLOCK, limit=DIFF_REGIONS_MAX):
+    """Regions of differing pixels: the cells of a block grid holding
+    any, joined with their 8 neighbours (on a coarser grid while there
+    are more than limit), each shrunk to the pixels inside it.  rows:
+    {y: diff_row flags} of a w x h area.  Boxes (x0, y0, x1, y1, count)
+    in that area's pixels, top to bottom."""
+    grid = {}
+    for y, flags in rows.items():
+        grid[y // block] = grid.get(y // block, 0) | _diff_blocks(flags,
+                                                                  block)
+    width = -(-w // block)
+    cells = set()
+    for cy, bits in grid.items():
+        for cx, hit in enumerate(bits.to_bytes(width, "big")):
+            if hit:
+                cells.add((cx, cy))
+    clusters = _diff_clusters(cells)
+    while len(clusters) > limit:
+        block *= 2
+        cells = set((cx // 2, cy // 2) for cx, cy in cells)
+        clusters = _diff_clusters(cells)
+    regions = []
+    for cx0, cy0, cx1, cy1 in clusters:
+        px0, px1 = cx0 * block, min((cx1 + 1) * block, w)
+        top = bottom = None
+        lo, hi, count = px1, px0, 0
+        for y in range(cy0 * block, min((cy1 + 1) * block, h)):
+            flags = rows.get(y)
+            if flags is None:
+                continue
+            seg = flags[px0:px1]
+            rest = seg.lstrip(b"\0")
+            if not rest:
+                continue
+            lo = min(lo, px1 - len(rest))
+            hi = max(hi, px0 + len(seg.rstrip(b"\0")))
+            count += len(rest) - rest.count(0)
+            if top is None:
+                top = y
+            bottom = y
+        if top is not None:
+            regions.append((lo, top, hi, bottom + 1, count))
+    regions.sort(key=lambda r: (r[1], r[0]))
+    return regions
+
+
+def diff_layers(pa, spot_a, pb, spot_b, tolerance=0):
+    """Where two layers differ, each at its spot (top-left in layout
+    pixels): their own pixels compared byte for byte (beyond tolerance
+    levels when given) - the view's opacity and on/off play no part -
+    and only where both are.  Layout pixels throughout: {overlap: (x, y,
+    w, h) or None, count: differing pixels, regions: [(x0, y0, x1, y1,
+    count)] (diff_regions), masks: per region its tint (DIFF_TINT at
+    DIFF_TINT_ALPHA on every differing pixel inside the box - so where
+    boxes overlap, either mask paints the same), extent: (x0, y0, x1,
+    y1) around all regions or None}."""
+    ax, ay = spot_a
+    bx, by = spot_b
+    x0, y0 = max(ax, bx), max(ay, by)
+    x1 = min(ax + pa.get_width(), bx + pb.get_width())
+    y1 = min(ay + pa.get_height(), by + pb.get_height())
+    result = {"overlap": None, "count": 0, "regions": [], "masks": [],
+              "extent": None}
+    if x1 <= x0 or y1 <= y0:
+        return result
+    w, h = x1 - x0, y1 - y0
+    result["overlap"] = (x0, y0, w, h)
+    if pa.get_has_alpha() != pb.get_has_alpha():  # RGBA against RGBA
+        if pa.get_has_alpha():
+            pb = pb.add_alpha(False, 0, 0, 0)
+        else:
+            pa = pa.add_alpha(False, 0, 0, 0)
+    n = pa.get_n_channels()
+    span = w * n
+    consts = diff_tol_consts(span, tolerance) if tolerance > 0 else None
+    da, db = pa.get_pixels(), pb.get_pixels()
+    sa, sb = pa.get_rowstride(), pb.get_rowstride()
+    ia = (y0 - ay) * sa + (x0 - ax) * n
+    ib = (y0 - by) * sb + (x0 - bx) * n
+    rows = {}
+    count = 0
+    for y in range(h):
+        ra = da[ia:ia + span]
+        rb = db[ib:ib + span]
+        ia += sa
+        ib += sb
+        if ra == rb:
+            continue
+        flags = diff_row(ra, rb, n, consts)
+        rest = flags.lstrip(b"\0")
+        if not rest:
+            continue  # every byte within the tolerance
+        rows[y] = flags
+        count += len(rest) - rest.count(0)
+    result["count"] = count
+    if not rows:
+        return result
+    tint = bytes(DIFF_TINT + (0,))
+    for rx0, ry0, rx1, ry1, cnt in diff_regions(rows, w, h):
+        mw = rx1 - rx0
+        data = bytearray(tint * (mw * (ry1 - ry0)))
+        for y in range(ry0, ry1):
+            flags = rows.get(y)
+            if flags is not None:
+                at = (y - ry0) * mw * 4
+                data[at + 3:at + mw * 4:4] = \
+                    flags[rx0:rx1].translate(_DIFF_ALPHA)
+        # bytes, not the bytearray: PyGObject copies a bytearray byte by
+        # byte (~1 s for 45 MB), bytes in one go
+        result["masks"].append(GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(bytes(data)), GdkPixbuf.Colorspace.RGB, True, 8,
+            mw, ry1 - ry0, mw * 4))
+        result["regions"].append((x0 + rx0, y0 + ry0, x0 + rx1, y0 + ry1,
+                                  cnt))
+    regions = result["regions"]
+    result["extent"] = (min(r[0] for r in regions),
+                        min(r[1] for r in regions),
+                        max(r[2] for r in regions),
+                        max(r[3] for r in regions))
+    return result
+
+
 def export_composite(specs, out_path, ppu=None, unit=None, note=None,
                      legend=None, legend_entries=None, annos=()):
     """-c ... --composite OUT: write the blend of the layers ({path,
@@ -920,6 +1134,12 @@ class Viewer(object):
                                  # ("e") stays distinguishable
     HINT_CASING = 0x00000090     # next-level coverage outline
     HINT_CORE = 0x33BBFFFF
+    DIFF_BOX_CASING = 0x000000A0  # the box around a region of differences
+    DIFF_BOX_CORE = 0xFF00FFFF    # magenta, like the tint (DIFF_TINT)
+    DIFF_BOX_CURRENT = 0xFFD819FF  # the region g / Shift+G went to
+    DIFF_BOX_PAD = 2             # screen px between a box and its pixels
+    DIFF_BOX_MIN = 9             # screen px: no box drawn smaller
+    DIFF_GOTO_ZOOM_MAX = 8.0     # g zooms in to 800% at most
     DRAG_SLOP = 4                # px: press-release within this is a click
     SNAP_RADIUS = 14             # ruler edge snap: search radius, screen px
     SNAP_MIN_GRAD = 40           # Sobel magnitude below this is "flat"
@@ -992,6 +1212,14 @@ class Viewer(object):
         self.layer_pending = None   # idle source of a coalesced rebuild
         self.layer_syncing = False  # panel widgets being set from the state
         self.layer_rows = []        # per layer: (check, name, scale, percent)
+        # Diff ("x"): the base and the selected layer compared pixel by
+        # pixel where they sit (diff_layers); the marks are an overlay.
+        self.diff_mode = False
+        self.diff_tolerance = 0     # per channel levels; kept all session
+        self.diff_result = None     # diff_layers() + "key", "pair"
+        self.diff_index = -1        # region g / Shift+G went to last
+        self.diff_pending = None    # idle source of a tolerance change
+        self.diff_drawn = None      # geometry of the rendered marks
         # Overlay visibility in three switches: "?" the key strip and the
         # bottom readouts (zoom/size at the left, path at the right), "i"
         # the image's own info (legend, note, next-level outline), Tab the
@@ -1127,8 +1355,9 @@ class Viewer(object):
         # Stack hint: outline of the area the next magnification covers.
         self.hint_drawn = None
         self.hint_image = Gtk.Image()
+        self.diff_image = Gtk.Image()  # the layer diff's marks
         for widget in (self.ruler_line, self.ruler_label, self.hint_image,
-                       self.snap_marker, self.zoom_box):
+                       self.diff_image, self.snap_marker, self.zoom_box):
             widget.set_halign(Gtk.Align.START)
             widget.set_valign(Gtk.Align.START)
             widget.set_no_show_all(True)
@@ -1339,6 +1568,40 @@ class Viewer(object):
                        self.layer_remove_button,
                        self.panel_button("Add...", self.ask_add_layers)):
             edit_row.pack_start(button, False, False, 0)
+        # Diff: the toggle with its readout, then the tolerance (diff on)
+        self.layer_diff_button = self.panel_button(
+            "Diff", lambda: self.set_diff_mode(not self.diff_mode),
+            toggle=True)
+        self.layer_diff_button.set_tooltip_text(
+            "mark where the base and the selected layer differ  (x)\n"
+            "their own pixels where they sit now; opacity and on/off\n"
+            "play no part.  g / Shift+G: next / previous difference")
+        self.layer_diff_info = Gtk.Label()
+        self.layer_diff_info.set_xalign(0)
+        diff_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        diff_row.pack_start(self.layer_diff_button, False, False, 0)
+        diff_row.pack_start(self.layer_diff_info, False, False, 0)
+        tol_title = Gtk.Label()
+        tol_title.set_markup('<span foreground="#f0f0f0" size="small">'
+                             'tolerance</span>')
+        self.layer_tol_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 0, DIFF_TOLERANCE_MAX, 1)
+        self.layer_tol_scale.set_digits(0)
+        self.layer_tol_scale.set_draw_value(False)
+        self.layer_tol_scale.set_can_focus(False)
+        self.layer_tol_scale.set_size_request(110, -1)
+        self.layer_tol_scale.set_tooltip_text(
+            "channel values this close (0-255 levels) count as equal;"
+            " 0 = exact")
+        self.layer_tol_scale.connect("value-changed", self.on_tol_scale)
+        self.layer_tol_value = Gtk.Label()
+        self.layer_tol_value.set_width_chars(3)
+        self.layer_tol_value.set_xalign(1)
+        self.layer_tol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                                     spacing=6)
+        for widget in (tol_title, self.layer_tol_scale,
+                       self.layer_tol_value):
+            self.layer_tol_row.pack_start(widget, False, False, 0)
         capture_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                               spacing=4)
         for text, action in (("Copy View", self.copy_view_to_clipboard),
@@ -1349,7 +1612,8 @@ class Viewer(object):
         layer_hint = Gtk.Label()
         layer_hint.set_markup(
             '<span foreground="#a8a8a8" size="small">1-9 on/off  ·  [ ] '
-            'select  ·  { } opacity  ·  arrows/a move  ·  l hides</span>')
+            'select  ·  { } opacity  ·  l hides\narrows/a move  ·  x diff'
+            '  ·  g/G next/previous difference</span>')
         layer_hint.set_xalign(0)
         self.layer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
                                  spacing=4)
@@ -1359,9 +1623,12 @@ class Viewer(object):
                        self.layer_box.set_margin_bottom):
             setter(7)
         for child in (layer_title, self.layer_scroll, self.layer_info,
-                      edit_row, capture_row, layer_hint):
+                      edit_row, diff_row, self.layer_tol_row, capture_row,
+                      layer_hint):
             self.layer_box.pack_start(child, False, False, 0)
         self.layer_box.show_all()
+        self.layer_tol_row.hide()        # sync_layer_panel: with the diff
+        self.layer_diff_info.hide()
         self.layer_frame = Gtk.Frame()
         self.layer_frame.set_name("flateyes-layers")
         self.layer_frame.get_style_context().add_provider(
@@ -1376,6 +1643,7 @@ class Viewer(object):
         self.overlay = Gtk.Overlay()
         self.overlay.add(self.scroll)
         self.overlay.add_overlay(self.hint_image)
+        self.overlay.add_overlay(self.diff_image)  # under the annotations
         self.overlay.add_overlay(self.anno_image)
         # The legend is an info overlay: it sits above the drawn
         # annotations, but below the live ruler so a measurement into
@@ -1391,10 +1659,11 @@ class Viewer(object):
         self.overlay.add_overlay(self.note_scroll)
         self.overlay.add_overlay(self.layer_frame)  # takes clicks
         self.overlay.add_overlay(self.toast_label)
-        for child in (self.legend_frame, self.hint_image, self.anno_image,
-                      self.ruler_line, self.ruler_label, self.snap_marker,
-                      self.zoom_box, self.help_label, self.status_label,
-                      self.path_label, self.note_scroll, self.toast_label):
+        for child in (self.legend_frame, self.hint_image, self.diff_image,
+                      self.anno_image, self.ruler_line, self.ruler_label,
+                      self.snap_marker, self.zoom_box, self.help_label,
+                      self.status_label, self.path_label, self.note_scroll,
+                      self.toast_label):
             try:
                 # Let clicks/wheel over the overlays fall through to the image.
                 self.overlay.set_overlay_pass_through(child, True)
@@ -2517,6 +2786,12 @@ class Viewer(object):
                 self.layer_active + 1, len(self.layers)))
                 + " " + GLib.markup_escape_text(
                     os.path.basename(layer["path"])))
+            res = self.diff_result if self.diff_mode else None
+            if res is not None:
+                parts.append("diff " + value % (
+                    "no overlap" if res["overlap"] is None
+                    else "%s px" % format(res["count"], ",")
+                    if res["count"] else "identical"))
         parts.append(value % ("%dx%d" % (img_w, img_h)))
         if self.animation is not None:
             parts.append("animation")
@@ -2597,12 +2872,20 @@ class Viewer(object):
         if self.layer_pending is not None:
             GLib.source_remove(self.layer_pending)
             self.layer_pending = None
+        if self.diff_pending is not None:
+            GLib.source_remove(self.diff_pending)
+            self.diff_pending = None
         self.layer_mode = False
         self.layers = []
         self.layer_active = 0
         self.layer_align = False
         self.layer_drag = None
         self.layer_geom = None
+        self.diff_mode = False
+        self.diff_result = None     # frees the tint mask
+        self.diff_index = -1
+        self.diff_drawn = None
+        self.diff_image.hide()
         self.layer_rows = []
         for child in self.layer_grid.get_children():
             child.destroy()
@@ -2672,6 +2955,7 @@ class Viewer(object):
                 self.apply_pending_center()  # no new allocation to wait for
         else:
             self.update_tile(force=True)
+        self.update_diff()       # the compared pair may have moved
         self.update_title()
         self.sync_layer_panel()
 
@@ -2789,6 +3073,19 @@ class Viewer(object):
             self.layer_move_button.set_active(self.layer_align)
             self.layer_center_button.set_sensitive(layer["offset"] != (0, 0))
             self.layer_remove_button.set_sensitive(self.layer_active > 0)
+            self.layer_diff_button.set_active(self.diff_mode)
+            self.layer_diff_info.set_visible(self.diff_mode)
+            self.layer_tol_row.set_visible(self.diff_mode)
+            if self.diff_mode:
+                self.layer_diff_info.set_markup(
+                    '<span foreground="#f0f0f0" size="small">%s</span>'
+                    % GLib.markup_escape_text(self.diff_readout()))
+            if int(round(self.layer_tol_scale.get_value())) \
+                    != self.diff_tolerance:
+                self.layer_tol_scale.set_value(self.diff_tolerance)
+            self.layer_tol_value.set_markup(
+                '<span foreground="#f0f0f0" size="small">%d</span>'
+                % self.diff_tolerance)
         finally:
             self.layer_syncing = False
 
@@ -2850,6 +3147,8 @@ class Viewer(object):
         self.sync_layer_panel()
         self.update_title()       # the path and status readouts follow
         self.update_mode_toast()
+        if self.diff_mode:        # 3+ layers: the compared pair changes
+            self.refresh_diff()
 
     def set_layer_visible(self, index, visible):
         layer = self.layers[index]
@@ -2978,6 +3277,256 @@ class Viewer(object):
             self.layer_align = False
             self.layer_drag = None
             self.sync_layer_panel()
+
+    # -- layer diff ("x") ------------------------------------------------------
+
+    def diff_pair(self):
+        """The two layers a diff compares - never more than two: the base
+        and the selected layer (layer 2 while the base is selected)."""
+        return (0, self.layer_active if self.layer_active > 0 else 1)
+
+    def set_diff_mode(self, active):
+        """"x": mark where the diff_pair layers differ - their own pixels
+        where they sit now, whatever their opacity or on/off - with a
+        tint on each differing pixel and a box around each region of
+        them, the boxes at screen scale so one pixel still shows when
+        zoomed out."""
+        if not self.layer_mode:
+            return
+        active = bool(active)
+        if active and not self.draw_visible:
+            self.draw_visible = True    # the marks are drawings (Tab)
+            self.update_view_overlays()
+        self.diff_mode = active
+        self.diff_index = -1
+        if active:
+            self.flush_layers()         # compare what a pending move made
+            self.update_diff()
+            res = self.diff_result
+            self.show_toast("diff " + self.diff_readout(True) + (
+                "  (g: go to them)" if res["regions"] else ""))
+        else:
+            if self.diff_pending is not None:
+                GLib.source_remove(self.diff_pending)
+                self.diff_pending = None
+            self.diff_result = None     # frees the tint mask
+            self.show_toast("diff off")
+        self.update_diff_overlay()
+        self.sync_layer_panel()
+        self.fit_layer_panel()          # the tolerance row came or went
+        self.update_status()
+
+    def update_diff(self):
+        """Compare the pair again once it, a position of it or the
+        tolerance changed (diff_layers), then redraw the marks."""
+        if not (self.diff_mode and self.layer_mode):
+            return
+        pair = self.diff_pair()
+        spots, _ = layer_layout(self.layers)
+        a, b = self.layers[pair[0]], self.layers[pair[1]]
+        key = (pair, a["pixbuf"], b["pixbuf"], spots[pair[0]],
+               spots[pair[1]], self.diff_tolerance)
+        if self.diff_result is None or self.diff_result["key"] != key:
+            self.diff_result = None     # the old mask goes first
+            result = diff_layers(a["pixbuf"], spots[pair[0]], b["pixbuf"],
+                                 spots[pair[1]], self.diff_tolerance)
+            result["key"], result["pair"] = key, pair
+            self.diff_result = result
+            self.diff_index = -1
+            self.diff_drawn = None
+        self.update_diff_overlay()
+
+    def refresh_diff(self):
+        """Compare once the pending events are handled (a tolerance drag
+        or a run of layer selections)."""
+        if self.diff_pending is None:
+            self.diff_pending = GLib.idle_add(self.on_diff_idle)
+
+    def on_diff_idle(self):
+        self.diff_pending = None
+        self.update_diff()
+        self.sync_layer_panel()
+        self.update_status()
+        return False
+
+    def flush_diff(self):
+        if self.diff_pending is not None:
+            GLib.source_remove(self.diff_pending)
+            self.on_diff_idle()
+
+    def diff_readout(self, long=False):
+        """'1 vs 2: 1,234 px in 5 regions' and the like (long: with the
+        share of the overlap, for the toast)."""
+        res = self.diff_result
+        if res is None:
+            return ""
+        head = "%d vs %d: " % (res["pair"][0] + 1, res["pair"][1] + 1)
+        if res["overlap"] is None:
+            return head + "no overlap"
+        if not res["count"]:
+            return head + "identical" + (
+                " within %d" % self.diff_tolerance
+                if self.diff_tolerance else "")
+        regions = len(res["regions"])
+        share = ""
+        if long:
+            area = res["overlap"][2] * res["overlap"][3]
+            share = " (%s%%)" % self.trim_decimal(
+                100.0 * res["count"] / area, 2 if res["count"] * 100 >= area
+                else 4)
+        return "%s%s px%s in %d region%s" % (
+            head, format(res["count"], ","), share, regions,
+            "" if regions == 1 else "s")
+
+    def on_tol_scale(self, scale):
+        if self.layer_syncing:
+            return
+        value = int(round(scale.get_value()))
+        if value != self.diff_tolerance:
+            self.diff_tolerance = value
+            self.sync_layer_panel()     # the number beside the slider
+            self.refresh_diff()
+
+    def goto_difference(self, step):
+        """g / Shift+G: center the next / previous region of differences
+        (top to bottom).  From a view it would be lost in (zoomed out,
+        or larger than the view) it is zoomed to, up to 800%."""
+        if not self.layer_mode:
+            self.show_toast("no layers: Ctrl+L stacks images over this one")
+            return
+        if self.diff_mode:
+            self.flush_layers()
+            self.flush_diff()
+        else:
+            self.set_diff_mode(True)
+        res = self.diff_result
+        regions = res["regions"] if res is not None else []
+        if not regions:
+            self.show_toast("diff " + self.diff_readout())
+            return
+        if self.diff_index < 0:
+            self.diff_index = 0 if step > 0 else len(regions) - 1
+        else:
+            self.diff_index = (self.diff_index + step) % len(regions)
+        x0, y0, x1, y1, pixels = regions[self.diff_index]
+        ox, oy = self.layer_geom[0][:2]
+        center = self.world_from_px(((x0 + x1) / 2.0 - ox,
+                                     (y0 + y1) / 2.0 - oy), 0)
+        page_w = self.scroll.get_hadjustment().get_page_size()
+        page_h = self.scroll.get_vadjustment().get_page_size()
+        scale = self.scale_shown
+        if page_w > 1 and page_h > 1 and (
+                self.fit_mode or scale < 1
+                or (x1 - x0) * scale > page_w * 0.8
+                or (y1 - y0) * scale > page_h * 0.8):
+            # the region plus about its own size (48 px at least) around
+            scale = min(page_w / ((x1 - x0) * 1.5 + 48),
+                        page_h / ((y1 - y0) * 1.5 + 48),
+                        self.DIFF_GOTO_ZOOM_MAX)
+        self.set_view_scale(scale * self.active_level()["ppu"], center)
+        self.update_diff_overlay()      # the box of this one stands out
+        self.show_toast("difference %d/%d: %dx%d px, %s px differ" % (
+            self.diff_index + 1, len(regions), x1 - x0, y1 - y0,
+            format(pixels, ",")))
+
+    def update_diff_overlay(self):
+        """The diff marks over the view: each differing pixel tinted
+        (zoomed out, any of them under a screen pixel tints it all) and
+        each region boxed at screen scale, so a single pixel is still
+        found in a fit view.  The tint lines up with the picture's own
+        pixel squares: the viewport scrolls by whole pixels."""
+        res = self.diff_result
+        if not (self.diff_mode and self.layer_mode and self.draw_visible) \
+                or res is None or not res["regions"] \
+                or self.rendered_size is None or self.layer_geom is None:
+            self.diff_drawn = None
+            self.diff_image.hide()
+            return
+        view = self.scroll.get_allocation()
+        img_alloc = self.canvas.get_allocation()
+        # GtkViewport moves its window by the int() of the adjustments
+        scroll_x = int(self.scroll.get_hadjustment().get_value())
+        scroll_y = int(self.scroll.get_vadjustment().get_value())
+        key = (id(res), self.diff_index, scroll_x, scroll_y,
+               self.scale_shown, self.rendered_size, self.layer_geom,
+               img_alloc.x, img_alloc.y, img_alloc.width, img_alloc.height,
+               view.width, view.height)
+        if key == self.diff_drawn:
+            return
+        self.diff_drawn = key
+        scale = self.scale_shown
+        origin = self.image_origin()
+        lx, ly = self.layer_geom[0][:2]   # the canvas origin in the layout
+
+        def at(x, y):   # layout pixels -> view
+            return (origin[0] + (x - lx) * scale - scroll_x,
+                    origin[1] + (y - ly) * scale - scroll_y)
+
+        ax, ay = at(*res["extent"][:2])
+        bx, by = at(*res["extent"][2:])
+        reach = self.DIFF_BOX_MIN + 4      # boxes stick out of the tint
+        x0 = max(int(math.floor(ax)) - reach, 0)
+        y0 = max(int(math.floor(ay)) - reach, 0)
+        x1 = min(int(math.ceil(bx)) + reach, view.width)
+        y1 = min(int(math.ceil(by)) + reach, view.height)
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            self.diff_image.hide()       # every mark is off the view
+            return
+        w, h = x1 - x0, y1 - y0
+        buf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, w, h)
+        buf.fill(0x00000000)
+        for (rx0, ry0, rx1, ry1, _), mask in zip(res["regions"],
+                                                 res["masks"]):
+            px0, py0 = at(rx0, ry0)
+            px1, py1 = at(rx1, ry1)
+            dx0 = max(int(math.floor(px0)) - x0, 0)
+            dy0 = max(int(math.floor(py0)) - y0, 0)
+            dx1 = min(int(math.ceil(px1)) - x0, w)
+            dy1 = min(int(math.ceil(py1)) - y0, h)
+            if dx1 <= dx0 or dy1 <= dy0:
+                continue
+            if scale >= 1:   # pixel squares; overlapping masks agree
+                mask.scale(buf, dx0, dy0, dx1 - dx0, dy1 - dy0, px0 - x0,
+                           py0 - y0, scale, scale,
+                           GdkPixbuf.InterpType.NEAREST)
+            else:            # added up, for the threshold below
+                mask.composite(buf, dx0, dy0, dx1 - dx0, dy1 - dy0,
+                               px0 - x0, py0 - y0, scale, scale,
+                               GdkPixbuf.InterpType.BILINEAR, 255)
+        if scale < 1:
+            # reduced: a screen pixel any differing pixel reaches is tinted
+            # in full, not averaged away (bytes: see diff_layers)
+            tinted = bytearray(bytes(DIFF_TINT + (0,)) * (w * h))
+            tinted[3::4] = buf.get_pixels()[3::4].translate(_DIFF_ALPHA)
+            buf = GdkPixbuf.Pixbuf.new_from_bytes(
+                GLib.Bytes.new(bytes(tinted)), GdkPixbuf.Colorspace.RGB,
+                True, 8, w, h, w * 4)
+        pad, least = self.DIFF_BOX_PAD, self.DIFF_BOX_MIN
+        for index, (rx0, ry0, rx1, ry1, _) in enumerate(res["regions"]):
+            px0, py0 = at(rx0, ry0)
+            px1, py1 = at(rx1, ry1)
+            px0, py0, px1, py1 = (px0 - pad - x0, py0 - pad - y0,
+                                  px1 + pad - x0, py1 + pad - y0)
+            grow = (least - (px1 - px0)) / 2.0
+            if grow > 0:
+                px0, px1 = px0 - grow, px1 + grow
+            grow = (least - (py1 - py0)) / 2.0
+            if grow > 0:
+                py0, py1 = py0 - grow, py1 + grow
+            if px1 < -4 or py1 < -4 or px0 > w + 4 or py0 > h + 4:
+                continue
+            if index == self.diff_index:   # where g / Shift+G went
+                strokes = ((4, self.DIFF_BOX_CASING),
+                           (2, self.DIFF_BOX_CURRENT))
+            else:
+                strokes = ((3, self.DIFF_BOX_CASING),
+                           (1, self.DIFF_BOX_CORE))
+            for width, rgba in strokes:
+                self.stamp_frame(buf, px0, py0, px1, py1, width, rgba)
+        self.diff_image.set_from_pixbuf(buf)
+        self.diff_image.set_margin_start(x0)
+        self.diff_image.set_margin_top(y0)
+        self.diff_image.show()
 
     def ask_add_layers(self):
         """Layers > Add Layers (Ctrl+L): images to stack over the view
@@ -4137,6 +4686,20 @@ class Viewer(object):
         if w > 0 and h > 0:
             buf.new_subpixbuf(x, y, w, h).fill(rgba)
 
+    @classmethod
+    def stamp_frame(cls, buf, ax, ay, bx, by, width, rgba):
+        """A rectangle outline, its lines width wide centered on the
+        edges of (ax, ay)-(bx, by)."""
+        off = width // 2
+        cls.fill_rect(buf, ax - off, ay - off, bx - ax + width, width,
+                      rgba)                                        # top
+        cls.fill_rect(buf, ax - off, by - off, bx - ax + width, width,
+                      rgba)                                        # bottom
+        cls.fill_rect(buf, ax - off, ay - off, width, by - ay + width,
+                      rgba)                                        # left
+        cls.fill_rect(buf, bx - off, ay - off, width, by - ay + width,
+                      rgba)                                        # right
+
     _pat_strips = {}   # (bitmap hex, rgba) -> tiled strip pixbuf
 
     @classmethod
@@ -4201,6 +4764,7 @@ class Viewer(object):
         self.update_ruler_overlay()
         self.update_snap_marker()
         self.update_hint_overlay()
+        self.update_diff_overlay()
         self.update_anno_overlay()
 
     # -- shape/text annotations ------------------------------------------
@@ -6388,18 +6952,9 @@ class Viewer(object):
         buf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8,
                                    x1 - x0, y1 - y0)
         buf.fill(0x00000000)
-        ax, ay = a[0] - x0, a[1] - y0
-        bx, by = b[0] - x0, b[1] - y0
         for width, rgba in ((3, self.HINT_CASING), (1, self.HINT_CORE)):
-            off = width // 2
-            self.fill_rect(buf, ax - off, ay - off,
-                           bx - ax + width, width, rgba)   # top
-            self.fill_rect(buf, ax - off, by - off,
-                           bx - ax + width, width, rgba)   # bottom
-            self.fill_rect(buf, ax - off, ay - off,
-                           width, by - ay + width, rgba)   # left
-            self.fill_rect(buf, bx - off, ay - off,
-                           width, by - ay + width, rgba)   # right
+            self.stamp_frame(buf, a[0] - x0, a[1] - y0, b[0] - x0, b[1] - y0,
+                             width, rgba)
         self.hint_image.set_from_pixbuf(buf)
         self.hint_image.set_margin_start(x0)
         self.hint_image.set_margin_top(y0)
@@ -6525,6 +7080,10 @@ class Viewer(object):
                 ("_Remove Layer", None, None,
                  lambda: layered() and self.layer_active > 0,
                  self.remove_layer),
+                None,
+                ("_Show Differences", "x", lambda: self.diff_mode, layered),
+                ("_Next Difference", "g", None, layered),
+                ("Pre_vious Difference", "<Shift>g", None, layered),
                 None,
                 ("Save C_omposite...", None, None, layered,
                  self.save_composite_as),
@@ -6692,6 +7251,9 @@ class Viewer(object):
             ("arrows,  Shift+arrows", "move the selected layer by 1 / 10"
                                       " px"),
             ("a", "move mode: drag the selected layer with the mouse"),
+            ("x", "diff: mark where the base and the selected layer"
+                  " differ (their own pixels, as placed)"),
+            ("g / Shift+G", "go to the next / previous difference"),
         )),
         ("Editing annotations", (
             ("s / Shift+S", "select, newest first / backwards"),
@@ -7187,6 +7749,14 @@ class Viewer(object):
             else:
                 self.show_toast("no layers: Ctrl+L stacks images over"
                                 " this one")
+        elif key in ("x", "X") and not ctrl:  # where two layers differ
+            if self.layer_mode:
+                self.set_diff_mode(not self.diff_mode)
+            else:
+                self.show_toast("no layers: Ctrl+L stacks images over"
+                                " this one")
+        elif key in ("g", "G") and not ctrl:  # to the next difference
+            self.goto_difference(-1 if shift else 1)
         elif self.layer_mode and len(key) in (1, 4) \
                 and key[-1] in "123456789" \
                 and (len(key) == 1 or key.startswith("KP_")):
@@ -7928,7 +8498,11 @@ def usage(stream):
         "          1-9 layer on/off, [/] select the layer below/above,\n"
         "          {/} its opacity -/+10%%, arrows move it by 1 px\n"
         "          (Shift: 10 px), a move mode: drag it with the\n"
-        "          mouse (Esc ends),\n"
+        "          mouse (Esc ends), x diff: tint the pixels where the\n"
+        "          base and the selected layer differ and box each\n"
+        "          cluster of them (their own pixels where they sit\n"
+        "          now, opacity and on/off aside; the panel sets a\n"
+        "          tolerance), g/G go to the next/previous one,\n"
         "      Ctrl+S save the annotations, PPU and legend (no autosave):\n"
         "             embedded into a PNG image itself, to a .fe\n"
         "             sidecar file for other formats; browsing to\n"
