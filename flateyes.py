@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.24.0"
+VERSION = "1.24.1"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -985,7 +985,8 @@ class Viewer(object):
                                     # offset px off the centered spot
         self.layer_active = 0       # the layer the keys and buttons act on
         self.layer_panel_visible = True  # "l"
-        self.layer_align = False    # "a": drag/arrows move the active layer
+        self.layer_align = False    # "a": the left drag moves the active
+                                    # layer (the arrows always do)
         self.layer_drag = None      # (x_root, y_root, offset) of a move drag
         self.layer_geom = None      # (canvas bounds, base spot) composed
         self.layer_pending = None   # idle source of a coalesced rebuild
@@ -1325,6 +1326,9 @@ class Viewer(object):
         self.layer_move_button = self.panel_button(
             "Move", lambda: self.set_layer_align(not self.layer_align),
             toggle=True)
+        self.layer_move_button.set_tooltip_text(
+            "drag the selected layer with the mouse  (a)\n"
+            "the arrows move it anytime  (Shift: 10 px)")
         self.layer_center_button = self.panel_button("Center",
                                                      self.center_layer)
         self.layer_remove_button = self.panel_button("Remove",
@@ -1345,7 +1349,7 @@ class Viewer(object):
         layer_hint = Gtk.Label()
         layer_hint.set_markup(
             '<span foreground="#a8a8a8" size="small">1-9 on/off  ·  [ ] '
-            'select  ·  { } opacity  ·  a move  ·  l hides</span>')
+            'select  ·  { } opacity  ·  arrows/a move  ·  l hides</span>')
         layer_hint.set_xalign(0)
         self.layer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
                                  spacing=4)
@@ -1731,7 +1735,7 @@ class Viewer(object):
         self.browser_active = False
         self.browser_box.hide()
         self.overlay.show()
-        self.scroll.grab_focus()  # arrow keys pan again
+        self.scroll.grab_focus()  # keys go to the image view again
         self.update_title()
         self.pump_warm()   # resume any cache warming the browser paused
 
@@ -2884,12 +2888,16 @@ class Viewer(object):
         else:
             target = max(0, (current + 9) // 10 * 10 - 10)
         self.set_layer_opacity(self.layer_active, target)
-        note = ""
-        if not layer["visible"]:
-            note = "  (hidden)" if self.layer_active >= 9 \
-                else "  (hidden: %d shows it)" % (self.layer_active + 1)
         self.show_toast("layer %d opacity %d%%%s"
-                        % (self.layer_active + 1, target, note))
+                        % (self.layer_active + 1, target,
+                           self.layer_hidden_note(self.layer_active)))
+
+    def layer_hidden_note(self, index):
+        """Toast suffix for a change made to a layer that is off."""
+        if self.layers[index]["visible"]:
+            return ""
+        return "  (hidden)" if index >= 9 \
+            else "  (hidden: %d shows it)" % (index + 1)
 
     def move_layer_to(self, index, offset):
         layer = self.layers[index]
@@ -2902,11 +2910,18 @@ class Viewer(object):
         self.update_mode_toast()  # the move toast reads the offset
 
     def nudge_layer(self, dx, dy, fast):
-        """Arrows in the move mode: one image pixel (Shift: 10)."""
+        """Arrows while comparing, in the move mode or not: the selected
+        layer moves one image pixel (Shift: 10).  Outside the move mode
+        (whose toast reads the offset already) a toast says where it
+        went."""
         step = 10 if fast else 1
-        ox, oy = self.layers[self.layer_active]["offset"]
-        self.move_layer_to(self.layer_active,
-                           (ox + dx * step, oy + dy * step))
+        index = self.layer_active
+        ox, oy = self.layers[index]["offset"]
+        self.move_layer_to(index, (ox + dx * step, oy + dy * step))
+        if not self.layer_align:
+            self.show_toast("layer %d %s%s" % (
+                index + 1, self.layer_offset_text(),
+                self.layer_hidden_note(index)))
 
     def center_layer(self):
         """Back to the centered spot (offset 0, 0)."""
@@ -2937,9 +2952,10 @@ class Viewer(object):
                         % (index + 1, os.path.basename(layer["path"])))
 
     def set_layer_align(self, active):
-        """"a": the left button drags the selected layer and the arrows
-        nudge it instead of panning.  Measuring, drawing and the
-        selection end; zooming (keys, right-drag) keeps working."""
+        """"a": the left button drags the selected layer instead of
+        panning (the arrows nudge it with or without this mode).
+        Measuring, drawing and the selection end; zooming (keys,
+        right-drag) keeps working."""
         active = bool(active) and self.layer_mode
         if active:
             if self.ruler_active:
@@ -6640,7 +6656,7 @@ class Viewer(object):
             ("0", "actual size (100%)"),
             ("f", "fit to window"),
             ("Enter / F11", "fullscreen (remote clients may swallow F11)"),
-            ("arrows, wheel, drag", "pan"),
+            ("drag, wheel", "pan"),
             (", / .", "previous / next image in the folder"),
             ("b", "thumbnail browser  (Esc/b back, BackSpace parent)"),
             ("[ / ]", "previous / next magnification level (stacks)"),
@@ -6673,8 +6689,9 @@ class Viewer(object):
             ("1 - 9", "layer on / off  (1 = the base at the bottom)"),
             ("[ / ]", "select the layer below / above"),
             ("{ / }", "opacity of the selected layer -/+ 10%"),
-            ("a", "move the selected layer: drag, or arrows"
-                  " (Shift: 10 px)"),
+            ("arrows,  Shift+arrows", "move the selected layer by 1 / 10"
+                                      " px"),
+            ("a", "move mode: drag the selected layer with the mouse"),
         )),
         ("Editing annotations", (
             ("s / Shift+S", "select, newest first / backwards"),
@@ -7186,15 +7203,17 @@ class Viewer(object):
         elif key in ("Left", "Right", "Up", "Down",
                      "KP_Left", "KP_Right", "KP_Up", "KP_Down") \
                 and self.valid_selection() is not None:
-            # with a selection the arrows move it instead of panning
+            # with a selection the arrows move it
             self.move_selection(
                 key.endswith("Right") - key.endswith("Left"),
                 key.endswith("Down") - key.endswith("Up"),
                 bool(shift))
         elif key in ("Left", "Right", "Up", "Down",
                      "KP_Left", "KP_Right", "KP_Up", "KP_Down") \
-                and self.layer_align:
-            # the move mode: the arrows nudge the selected layer
+                and self.layer_mode and not ctrl:
+            # comparing: the arrows nudge the selected layer, move mode or
+            # not (plain arrows have no other use: GTK binds only
+            # Ctrl+arrows on the scrolled window, left to it here)
             self.nudge_layer(key.endswith("Right") - key.endswith("Left"),
                              key.endswith("Down") - key.endswith("Up"),
                              bool(shift))
@@ -7907,8 +7926,9 @@ def usage(stream):
         "          to move, center or remove the selected layer, add\n"
         "          more, copy or save the view and save the composite),\n"
         "          1-9 layer on/off, [/] select the layer below/above,\n"
-        "          {/} its opacity -/+10%%, a move mode: drag it, or\n"
-        "          arrows by 1 px (Shift: 10 px), Esc ends,\n"
+        "          {/} its opacity -/+10%%, arrows move it by 1 px\n"
+        "          (Shift: 10 px), a move mode: drag it with the\n"
+        "          mouse (Esc ends),\n"
         "      Ctrl+S save the annotations, PPU and legend (no autosave):\n"
         "             embedded into a PNG image itself, to a .fe\n"
         "             sidecar file for other formats; browsing to\n"
