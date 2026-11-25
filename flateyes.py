@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.26.0"
+VERSION = "1.26.1"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -1126,6 +1126,8 @@ class Viewer(object):
     TILE_WHOLE_MAX = 1 << 23     # rendered px shown as one piece; above,
                                  # only the part around the viewport
     TILE_MARGIN = 512            # screen px rendered past each view edge
+    HELP_STRIP_CLEARANCE = 48    # top margin of the chips under the key
+                                 # strip while it shows
     LEGEND_FRACTION = 1.0 / 3.0  # max image legend width: share of the
                                  # work area (height: the column's)
     RULER_CORE = 0xFFFFFFFF      # plain white solid ruler, no casing
@@ -1225,12 +1227,15 @@ class Viewer(object):
         # bottom readouts (zoom/size at the left, path at the right), "i"
         # the image's own info (legend, note, next-level outline), Tab the
         # drawing overlays (ruler, annotations) - or all of them at once.
-        # "o" keeps its own switch.
-        self.help_visible = True    # "?": key strip, readouts, path
+        # "o" keeps its own switch.  The window opens with the image and
+        # its own info only: the key strip and readouts wait for "?".
+        self.help_visible = False   # "?": key strip, readouts, path
         self.meta_visible = True    # "i": legend, note, level outline
         self.draw_visible = True    # Tab
         self.hint_enabled = True    # "o"
         self.anno_highlight = False  # "h": emphasize the drawn shapes
+        self.overlays_hidden = None  # what Tab hid: (draw, meta, help,
+                                     # layer panel), the next Tab restores
 
         self.window = Gtk.Window(title=APP)
         self.window.connect("destroy", lambda *a: Gtk.main_quit())
@@ -1417,8 +1422,7 @@ class Viewer(object):
         self.note_scroll.add(self.note_label)
         self.note_scroll.set_halign(Gtk.Align.START)
         self.note_scroll.set_valign(Gtk.Align.START)
-        self.note_scroll.set_margin_top(48)
-        self.note_scroll.set_margin_start(8)
+        self.note_scroll.set_margin_start(8)  # top: apply_help_visibility
         self.note_scroll.set_no_show_all(True)
         self.fit_requested = {}  # last size_request per info scroller
 
@@ -1661,7 +1665,7 @@ class Viewer(object):
         self.layer_frame.add(self.layer_box)
         self.layer_frame.set_halign(Gtk.Align.END)
         self.layer_frame.set_valign(Gtk.Align.START)
-        self.layer_frame.set_margin_top(48)   # below the key help strip
+        # (its top margin follows the key strip: apply_help_visibility)
         self.layer_frame.set_margin_end(8)
         self.layer_frame.set_no_show_all(True)
 
@@ -4085,7 +4089,12 @@ class Viewer(object):
         # "?" owns the key strip and both bottom readouts; "i" the note
         for widget in (self.help_label, self.status_label, self.path_label):
             widget.set_visible(self.help_visible)
+        # the note and the layer panel drop below the strip while it shows
+        top = self.HELP_STRIP_CLEARANCE if self.help_visible else 8
+        for widget in (self.note_scroll, self.layer_frame):
+            widget.set_margin_top(top)
         self.update_note_overlay()
+        self.fit_layer_panel()  # its room changed with the margin
 
     def update_note_overlay(self):
         """The note chip at the top-left: follows the info overlays,
@@ -7331,8 +7340,9 @@ class Viewer(object):
         )),
         ("Overlays", (
             ("i", "legend, note, level outline"),
-            ("?", "key help strip, zoom/size readout, file path"),
-            ("Tab", "every overlay on / off"),
+            ("?", "key help strip, zoom/size readout, file path"
+                  " (off at start)"),
+            ("Tab", "hide every overlay / bring back the ones shown"),
             ("o", "next-level outline (stacks)"),
             ("h", "highlight the drawn shapes"),
         )),
@@ -7954,10 +7964,22 @@ class Viewer(object):
             visible = self.draw_visible or self.help_visible \
                 or self.meta_visible \
                 or (self.layer_mode and self.layer_panel_visible)
-            self.draw_visible = self.meta_visible = self.help_visible \
-                = not visible
+            if visible:  # hide them all, remembering which were up
+                self.overlays_hidden = (self.draw_visible, self.meta_visible,
+                                        self.help_visible,
+                                        self.layer_panel_visible)
+                state = (False, False, False, False)
+            else:  # bring back what was up (the key strip stays off
+                   # when "?" had it off), or everything
+                state = self.overlays_hidden
+                self.overlays_hidden = None
+                if state is None or not (any(state[:3]) or (
+                        self.layer_mode and state[3])):
+                    state = (True, True, True, True)
+            self.draw_visible, self.meta_visible, self.help_visible = \
+                state[:3]
             if self.layer_mode:  # the layer panel goes along
-                self.layer_panel_visible = not visible
+                self.layer_panel_visible = state[3]
                 self.apply_layer_panel_visibility()
             self.apply_help_visibility()
             self.apply_legend_visibility()
@@ -8563,8 +8585,9 @@ def usage(stream):
         "      o next-level outline,\n"
         "      i legend, note and level outline on/off,\n"
         "      ? key help strip, zoom/size readout (bottom-left) and\n"
-        "        file path (bottom-right) on/off,\n"
-        "      Tab all overlays (drawings, info and readouts) on/off,\n"
+        "        file path (bottom-right) on/off (off at start),\n"
+        "      Tab hides all overlays (drawings, info and readouts),\n"
+        "        again brings back the ones that were up,\n"
         "      [/] stack level, p set PPU,\n"
         "      r ruler (Shift = free angle, Esc ends),\n"
         "      m edge snap for the ruler (off by default): the points\n"
