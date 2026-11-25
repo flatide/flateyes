@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.25.0"
+VERSION = "1.26.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -1126,7 +1126,8 @@ class Viewer(object):
     TILE_WHOLE_MAX = 1 << 23     # rendered px shown as one piece; above,
                                  # only the part around the viewport
     TILE_MARGIN = 512            # screen px rendered past each view edge
-    LEGEND_FRACTION = 1.0 / 3.0  # max legend size relative to the window
+    LEGEND_FRACTION = 1.0 / 3.0  # max image legend width: share of the
+                                 # work area (height: the column's)
     RULER_CORE = 0xFFFFFFFF      # plain white solid ruler, no casing
                                  # (matches floe)
     HANDLE_CASING = 0x000000B4   # selection handles, 0xRRGGBBAA
@@ -1237,6 +1238,7 @@ class Viewer(object):
         self.window.connect("key-press-event", self.on_key)
         self.window.connect("focus-in-event", self.on_focus_in)
         self.window.connect("window-state-event", self.on_window_state)
+        self.window.connect("configure-event", self.on_configure)
 
         # Thumbnail browser ("b"): a second screen listing one folder's
         # subfolders and images.  Only a single level is read at a time,
@@ -1379,9 +1381,9 @@ class Viewer(object):
         self.help_label.set_justify(Gtk.Justification.CENTER)
         self.help_label.set_no_show_all(True)
 
-        # The file's full path sits at the bottom-right (the legend moves
-        # up to clear it), the scale/size/ppu readout at the bottom-left,
-        # so the window title only needs to fit the file name.
+        # The file's full path sits at the bottom-right, the
+        # scale/size/ppu readout at the bottom-left, so the window title
+        # only needs to fit the file name.
         self.path_label = Gtk.Label()
         self.path_tooltip = None    # full path when the readout is shortened
         self.path_label.set_name("flateyes-status")
@@ -1400,9 +1402,8 @@ class Viewer(object):
 
         # Per-image note ("n"): free-form text without position or
         # style, pinned to the top-left as an info chip and saved into
-        # the same metadata (note= line).  The left side keeps it clear
-        # of the legend, and the top margin drops it below the key help
-        # strip (like the legend clears the path readout).
+        # the same metadata (note= line).  The top margin drops it below
+        # the key help strip.
         self.note = ""
         self.note_label = Gtk.Label()
         self.note_label.set_name("flateyes-status")
@@ -1501,7 +1502,8 @@ class Viewer(object):
             adj.connect("value-changed", self.on_view_moved)
 
         # Legend: optional second image, or a text-defined swatch table,
-        # overlaid at the bottom-right corner.
+        # in a column of its own right of the view (bottom-aligned, like
+        # fe_embed's export panel), so the picture never runs under it.
         self.legend_pixbuf = None
         self.legend_entries = None
         self.legend_rendered = None
@@ -1530,11 +1532,34 @@ class Viewer(object):
         self.legend_frame.get_style_context().add_provider(
             css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.legend_frame.add(legend_box)
-        self.legend_frame.set_halign(Gtk.Align.END)
+        self.legend_frame.set_halign(Gtk.Align.START)
         self.legend_frame.set_valign(Gtk.Align.END)
-        self.legend_frame.set_margin_end(12)
-        self.legend_frame.set_margin_bottom(40)  # clear the path readout
-        self.legend_frame.set_no_show_all(True)
+        for setter in (self.legend_frame.set_margin_start,
+                       self.legend_frame.set_margin_end,
+                       self.legend_frame.set_margin_top,
+                       self.legend_frame.set_margin_bottom):
+            setter(8)
+        self.legend_frame.show()  # its visibility lives on the column
+        # The column: a Gtk.Overlay over a spacer whose width request is
+        # the legend's width (fit_legend_column).  An overlay child adds
+        # nothing to the size request, so a tall legend never holds the
+        # window at its height - it scales down or scrolls instead.
+        self.legend_spacer = Gtk.Box()
+        self.legend_spacer.show()
+        self.legend_column = Gtk.Overlay()
+        self.legend_column.add(self.legend_spacer)
+        self.legend_column.add_overlay(self.legend_frame)
+        self.legend_column.set_no_show_all(True)
+        self.legend_column.connect("size-allocate",
+                                   self.on_legend_column_allocate)
+        self.legend_width = 0       # the column's width request, 0 = none
+        self.legend_fit_height = None  # column height last fitted to
+        self.legend_fit_pending = None  # idle refit after an allocation
+        # An image legend's width cap: a share of the work area, not of
+        # the window, so the column keeps its width as the window resizes.
+        self.legend_max_w = max(int(workarea_size()[0]
+                                    * self.LEGEND_FRACTION), 80)
+        self.resize_from = self.resize_target = None  # keep_view_width
 
         # Layer panel ("l", top-right): a row per layer, the top layer
         # first - visibility box, number and name (a click selects it),
@@ -1645,10 +1670,6 @@ class Viewer(object):
         self.overlay.add_overlay(self.hint_image)
         self.overlay.add_overlay(self.diff_image)  # under the annotations
         self.overlay.add_overlay(self.anno_image)
-        # The legend is an info overlay: it sits above the drawn
-        # annotations, but below the live ruler so a measurement into
-        # its corner stays readable.
-        self.overlay.add_overlay(self.legend_frame)
         self.overlay.add_overlay(self.ruler_line)
         self.overlay.add_overlay(self.ruler_label)
         self.overlay.add_overlay(self.snap_marker)
@@ -1659,7 +1680,7 @@ class Viewer(object):
         self.overlay.add_overlay(self.note_scroll)
         self.overlay.add_overlay(self.layer_frame)  # takes clicks
         self.overlay.add_overlay(self.toast_label)
-        for child in (self.legend_frame, self.hint_image, self.diff_image,
+        for child in (self.hint_image, self.diff_image,
                       self.anno_image, self.ruler_line, self.ruler_label,
                       self.snap_marker, self.zoom_box, self.help_label,
                       self.status_label, self.path_label, self.note_scroll,
@@ -1674,12 +1695,17 @@ class Viewer(object):
         self.overlay.set_has_tooltip(True)
         self.overlay.connect("query-tooltip", self.on_overlay_query_tooltip)
         self.overlay.connect("size-allocate", self.on_overlay_allocate)
+        # The image screen: the view, then the legend's column (shown
+        # only while there is a legend to show, see fit_legend_column).
+        self.view_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.view_row.pack_start(self.overlay, True, True, 0)
+        self.view_row.pack_start(self.legend_column, False, False, 0)
         # Menu bar: the same commands as the keys, laid out for
         # discovery (build_menubar); it hides while fullscreen.
         self.menubar = self.build_menubar()
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         root_box.pack_start(self.menubar, False, False, 0)
-        root_box.pack_start(self.overlay, True, True, 0)
+        root_box.pack_start(self.view_row, True, True, 0)
         root_box.pack_start(self.browser_box, True, True, 0)
         self.window.add(root_box)
 
@@ -1873,7 +1899,7 @@ class Viewer(object):
             self.unit = unit
         # A request text legend replaces the embedded one (Ctrl+S then
         # persists it); without one the embedded legend restored above
-        # stays.  An image legend is a display-only overlay on top.
+        # stays.  An image legend is display-only, shown in their place.
         if legend_entries is not None:
             self.legend_entries = legend_entries
         # The as-loaded state (request ppu/legend included) is the clean
@@ -1882,12 +1908,12 @@ class Viewer(object):
         self.anno_dirty = self.anno_notable = False
         self.legend_pixbuf = legend_pixbuf
         self.legend_rendered = None
-        if legend_pixbuf is not None:
-            self.render_legend()
-        else:
-            self.legend_image.clear()
+        if legend_pixbuf is None:
+            self.legend_image.clear()  # else fit_legend_column renders it
         self.build_text_legend()
+        legend_before = self.legend_width
         self.apply_legend_visibility()
+        self.keep_view_width(legend_before)
         if self.pixbuf is not None:
             self.rescale()
         else:
@@ -1992,7 +2018,7 @@ class Viewer(object):
             folder = os.path.dirname(os.path.abspath(self.path or "")) \
                 or os.getcwd()
         self.browser_active = True
-        self.overlay.hide()
+        self.view_row.hide()
         self.browser_box.set_no_show_all(False)
         self.browser_box.show_all()
         self.populate_browser(folder, select)
@@ -2003,7 +2029,7 @@ class Viewer(object):
         self.reset_thumb_work()
         self.browser_active = False
         self.browser_box.hide()
-        self.overlay.show()
+        self.view_row.show()
         self.scroll.grab_focus()  # keys go to the image view again
         self.update_title()
         self.pump_warm()   # resume any cache warming the browser paused
@@ -2449,13 +2475,59 @@ class Viewer(object):
     def set_initial_size(self):
         max_w, max_h = [int(v * 0.9) for v in workarea_size()]
         img_w, img_h = self.image_size()
+        # A legend takes a column at the right: the image fits the width
+        # it leaves, and a legend taller than the picture makes the
+        # window taller (up to the same cap).
+        legend_w, legend_h = self.fit_legend_column(max_h)
         # Follow the image's aspect ratio so the window opens without
         # large empty margins on either axis.
-        scale = min(float(max_w) / img_w, float(max_h) / img_h, 1.0)
+        scale = min(float(max(max_w - legend_w, 1)) / img_w,
+                    float(max_h) / img_h, 1.0)
+        # Measured before the window's show_all: with its items still
+        # hidden the bar would measure 0 px and the view come out short.
+        self.menubar.show_all()
         menu_h = self.menubar.get_preferred_height()[1]
         self.window.set_default_size(
-            max(int(img_w * scale) + 4, 320),
-            max(int(img_h * scale) + 4, 240) + menu_h)
+            max(int(img_w * scale) + 4 + legend_w, 320),
+            max(int(img_h * scale) + 4, legend_h, 240) + menu_h)
+
+    def keep_view_width(self, legend_before):
+        """After an open: the legend column came, went or changed width
+        (legend_before = its width until now).  Widen or narrow the
+        window by as much, so the view keeps its size and the legend
+        gets room of its own - as far as the work area allows.  A
+        maximized, tiled or fullscreen window stays: the view gives
+        way.  "i" and Tab never resize: they only lend the column's
+        room to the view."""
+        delta = self.legend_width - legend_before
+        win = self.window.get_window()
+        if not delta or win is None or not self.window.get_mapped():
+            return  # the first open: set_initial_size plans the window
+        state = win.get_state()
+        for name in ("MAXIMIZED", "FULLSCREEN", "TILED"):
+            flag = getattr(Gdk.WindowState, name, None)
+            if flag is not None and state & flag:
+                return
+        # A resize not yet answered by the window manager (remote X is
+        # slow, and browsing loads fast) is the base for the next one.
+        width, height = self.resize_target or self.window.get_size()
+        if delta > 0:
+            target = min(width + delta,
+                         max(width, int(workarea_size()[0] * 0.9)))
+        else:
+            target = max(width + delta, min(width, 320))
+        if target != width:
+            self.resize_from = self.window.get_size()
+            self.resize_target = (target, height)
+            self.window.resize(target, height)
+
+    def on_configure(self, widget, event):
+        # the window manager answered (or the user resized): sizes from
+        # here on start from the real one
+        if self.resize_target is not None \
+                and self.window.get_size() != self.resize_from:
+            self.resize_target = self.resize_from = None
+        return False
 
     # -- scaling -----------------------------------------------------------
 
@@ -3651,9 +3723,7 @@ class Viewer(object):
     def build_text_legend(self):
         """Rebuild the swatch/label rows from self.legend_entries.
         Long labels ellipsize at a fixed width instead of widening the
-        legend; hovering shows the full text (per-label tooltips when
-        the scroller takes events, the overlay handler answers while
-        events pass through)."""
+        legend; hovering shows the full text (per-label tooltips)."""
         for child in self.legend_grid.get_children():
             child.destroy()
         del self.legend_labels[:]
@@ -3743,19 +3813,13 @@ class Viewer(object):
         self.fill_rect(buf, w - 1, 0, 1, h, rgba)
         return buf
 
-    def render_legend(self, alloc=None):
-        """Scale the legend down (never up) to a corner-sized inset."""
+    def render_legend(self, max_w, max_h):
+        """Scale an image legend down (never up) into max_w x max_h."""
         if self.legend_pixbuf is None:
             return
-        if alloc is None:
-            alloc = self.overlay.get_allocation()
         img_w = self.legend_pixbuf.get_width()
         img_h = self.legend_pixbuf.get_height()
-        if alloc.width < 2 or alloc.height < 2:
-            scale = 1.0  # not realized yet; size-allocate will re-fit
-        else:
-            scale = min(alloc.width * self.LEGEND_FRACTION / img_w,
-                        alloc.height * self.LEGEND_FRACTION / img_h, 1.0)
+        scale = min(float(max_w) / img_w, float(max_h) / img_h, 1.0)
         width = max(1, int(round(img_w * scale)))
         height = max(1, int(round(img_h * scale)))
         if (width, height) == self.legend_rendered:
@@ -3766,6 +3830,61 @@ class Viewer(object):
         else:
             self.legend_image.set_from_pixbuf(self.legend_pixbuf.scale_simple(
                 width, height, GdkPixbuf.InterpType.BILINEAR))
+
+    def legend_shown(self):
+        """The legend column is up: "i" on and a legend to show."""
+        return self.meta_visible and (self.legend_pixbuf is not None
+                                      or bool(self.legend_entries))
+
+    def fit_legend_column(self, height=None):
+        """Fit the legend into the column's height - an image legend
+        scales down, a long text legend scrolls - and the column to the
+        legend's width.  height: the column's (default: the view's,
+        which it shares).  Returns the (width, height) the legend
+        wants, margins included; (0, 0) while the column is down."""
+        if height is None:
+            height = self.overlay.get_allocated_height()
+        if not self.legend_shown():
+            want = (0, 0)
+        elif height < 2:
+            return (self.legend_width, 0)  # not laid out: planned later
+        else:
+            self.legend_fit_height = height
+            frame = self.legend_frame
+            if self.legend_pixbuf is not None:
+                # the margins and the frame's border around the picture
+                chrome_w = frame.get_preferred_width()[1] \
+                    - self.legend_image.get_preferred_width()[1]
+                chrome_h = frame.get_preferred_height()[1] \
+                    - self.legend_image.get_preferred_height()[1]
+                self.render_legend(max(self.legend_max_w - chrome_w, 16),
+                                   max(height - chrome_h, 16))
+            else:
+                chrome_h = frame.get_preferred_height()[1] \
+                    - self.legend_scroll.get_preferred_height()[1]
+                self.fit_overlay_scroll(self.legend_scroll, self.legend_grid,
+                                        max(height - chrome_h, 40),
+                                        pass_through=False)
+            want = (frame.get_preferred_width()[1],
+                    frame.get_preferred_height()[1])
+        if want[0] != self.legend_width:
+            self.legend_width = want[0]
+            self.legend_spacer.set_size_request(want[0], -1)
+        return want
+
+    def on_legend_column_allocate(self, widget, allocation):
+        # Refit right after the allocation, not inside it: GTK drops a
+        # resize queued from within a size-allocate (the ancestors clear
+        # their "child needs allocation" mark when it returns), so the
+        # new size requests would only land with some later relayout.
+        if allocation.height != self.legend_fit_height \
+                and self.legend_fit_pending is None:
+            self.legend_fit_pending = GLib.idle_add(self.on_legend_fit_idle)
+
+    def on_legend_fit_idle(self):
+        self.legend_fit_pending = None
+        self.fit_legend_column()
+        return False
 
     def capture_view(self, callback):
         """Grab the visible viewport with the info overlays hidden and hand
@@ -3778,8 +3897,9 @@ class Viewer(object):
         self.capture_pending = True
         self.toast_label.hide()
         hidden = []
+        # (the legend's column is beside the view, outside the grab)
         for widget in (self.help_label, self.status_label, self.path_label,
-                       self.note_scroll, self.legend_frame, self.hint_image,
+                       self.note_scroll, self.hint_image,
                        self.snap_marker, self.layer_frame):
             if widget.get_visible():
                 widget.hide()
@@ -3978,16 +4098,17 @@ class Viewer(object):
         self.fit_info_overlays()
 
     def apply_legend_visibility(self):
-        if self.meta_visible and (self.legend_pixbuf is not None
-                                  or self.legend_entries):
+        """Show or drop the legend's column.  The view takes or gives
+        back its room; the window keeps its size (keep_view_width is
+        the opening's part)."""
+        if self.legend_shown():
             # A request image legend covers the (still saved) entries.
             self.legend_image.set_visible(self.legend_pixbuf is not None)
-            self.legend_scroll.set_visible(self.legend_pixbuf is None
-                                           and bool(self.legend_entries))
-            self.legend_frame.show()
+            self.legend_scroll.set_visible(self.legend_pixbuf is None)
+            self.legend_column.show()
         else:
-            self.legend_frame.hide()
-        self.fit_info_overlays()
+            self.legend_column.hide()
+        self.fit_legend_column()
 
     @staticmethod
     def transparent_scroller():
@@ -4007,23 +4128,21 @@ class Viewer(object):
         return scroll
 
     def fit_info_overlays(self, alloc=None):
-        """Size the note and the text legend to their content, capped
-        at a share of the window height: short content looks exactly
-        as before, longer content gets a scrollbar."""
+        """Size the note to its content, capped at half the view's
+        height: a short note looks exactly as before, a longer one gets
+        a scrollbar."""
         if alloc is None:
             alloc = self.overlay.get_allocation()
         if alloc.height < 2:
             return  # not laid out yet; size-allocate calls back in
         self.fit_overlay_scroll(self.note_scroll, self.note_label,
                                 max(int(alloc.height * 0.5), 60))
-        self.fit_overlay_scroll(self.legend_scroll, self.legend_grid,
-                                max(int(alloc.height * 0.6), 80),
-                                self.legend_frame)
 
-    def fit_overlay_scroll(self, scroll, content, max_h, wrapper=None):
-        """Give one overlay scroller its content's natural size up to
-        max_h.  While capped, the overlay stops passing events through,
-        so the wheel scrolls the content there instead of the image."""
+    def fit_overlay_scroll(self, scroll, content, max_h, pass_through=True):
+        """Give one info scroller its content's natural size up to
+        max_h.  pass_through: the scroller is an overlay on the view,
+        which stops passing events through while capped, so the wheel
+        scrolls the content there instead of the image."""
         if scroll.get_visible():
             w_nat = content.get_preferred_width()[1]
             h_nat = content.get_preferred_height_for_width(w_nat)[1]
@@ -4035,15 +4154,15 @@ class Viewer(object):
                 self.fit_requested[scroll] = request
                 scroll.set_size_request(*request)
         else:
-            overflow = False  # hidden (or image legend): pass through
+            overflow = False  # hidden: pass through
+        if not pass_through:
+            return
         try:
-            self.overlay.set_overlay_pass_through(wrapper or scroll,
-                                                  not overflow)
+            self.overlay.set_overlay_pass_through(scroll, not overflow)
         except AttributeError:  # GTK < 3.18: overlays take events anyway
             pass
 
     def on_overlay_allocate(self, widget, allocation):
-        self.render_legend(allocation)
         self.fit_info_overlays(allocation)
         self.fit_layer_panel(allocation)
 
@@ -4060,17 +4179,6 @@ class Viewer(object):
                 and hit(self.path_label):
             tooltip.set_text(self.path_tooltip)
             return True
-        # Ellipsized legend labels: while events pass through to the
-        # image, the labels never see the pointer, so answer here.
-        if self.legend_frame.get_visible() \
-                and self.legend_scroll.get_visible():
-            for label, _ in self.legend_labels:
-                if hit(label):
-                    text = self.legend_label_tooltip(label)
-                    if text is None:
-                        return False
-                    tooltip.set_text(text)
-                    return True
         return False
 
     # -- ruler ---------------------------------------------------------------
@@ -8337,8 +8445,10 @@ def usage(stream):
         "                            forwarding to a running viewer, and\n"
         "                            later runs without it still go to the\n"
         "                            primary instance, never to this window\n"
-        "  -l, --legend LEGEND_FILE  overlay LEGEND_FILE at the bottom-right\n"
-        "                            corner.  An image file shows as-is\n"
+        "  -l, --legend LEGEND_FILE  show LEGEND_FILE in a column right of\n"
+        "                            the image, never over it (the window\n"
+        "                            widens for it).  An image file shows\n"
+        "                            as-is (scaled down to fit)\n"
         "                            for this request only; any other\n"
         "                            file is a text legend definition\n"
         "                            drawn as swatch + label rows, one\n"
