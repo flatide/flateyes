@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.26.1"
+VERSION = "1.27.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -3695,7 +3695,7 @@ class Viewer(object):
 
     def save_view_as(self):
         """File > Save View As (Ctrl+Shift+S): the Ctrl+C capture - the
-        view as shown, info overlays left out - into a PNG file."""
+        view as shown, legend included - into a PNG file."""
         stem = os.path.splitext(os.path.basename(self.path or "view"))[0]
         self.capture_view(lambda pixbuf: self.finish_save_view(pixbuf, stem))
 
@@ -3891,26 +3891,30 @@ class Viewer(object):
         return False
 
     def capture_view(self, callback):
-        """Grab the visible viewport with the info overlays hidden and hand
-        the pixbuf to callback.  Painting only happens on frame clock ticks
-        back in the main loop, so the grab runs from a timeout after the
-        hidden widgets have actually left the screen."""
+        """Grab the view as shown and hand the pixbuf to callback: the
+        picture with whatever of its own marks is up - drawings, ruler,
+        diff marks, note, level outline, and the legend's column beside
+        it (the grab widens to take it in).  The viewer's own controls
+        leave the shot: key strip, readouts, layer panel, snap marker,
+        toast.  Painting only happens on frame clock ticks back in the
+        main loop, so the grab runs from a timeout after the hidden
+        widgets have actually left the screen."""
         win = self.window.get_window()
         if win is None or self.capture_pending:
             return
         self.capture_pending = True
         self.toast_label.hide()
         hidden = []
-        # (the legend's column is beside the view, outside the grab)
         for widget in (self.help_label, self.status_label, self.path_label,
-                       self.note_scroll, self.hint_image,
                        self.snap_marker, self.layer_frame):
             if widget.get_visible():
                 widget.hide()
                 hidden.append(widget)
 
         def grab():
-            alloc = self.overlay.get_allocation()
+            # the view and the legend's column (when up) side by side
+            alloc = (self.view_row if self.legend_column.get_visible()
+                     else self.overlay).get_allocation()
             pixbuf = Gdk.pixbuf_get_from_window(win, alloc.x, alloc.y,
                                                 alloc.width, alloc.height)
             for widget in hidden:
@@ -3922,7 +3926,7 @@ class Viewer(object):
         GLib.timeout_add(150, grab)
 
     def copy_view_to_clipboard(self):
-        """Ctrl+C: the visible viewport, info overlays excluded."""
+        """Ctrl+C: the view as shown, legend included (capture_view)."""
         self.capture_view(self.finish_copy)
 
     def finish_copy(self, pixbuf):
@@ -8618,7 +8622,8 @@ def usage(stream):
         "          input dialog prefilled,\n"
         "        Delete/BackSpace removes it, Esc deselects,\n"
         "      u/y undo/redo annotations (u also deletes, newest first),\n"
-        "      Ctrl+C copy the visible view (info hidden) to the clipboard,\n"
+        "      Ctrl+C copy the view as shown (drawings, note, legend; not\n"
+        "        the key strip, readouts or layer panel) to the clipboard,\n"
         "      Ctrl+Shift+S save that view as a PNG file instead,\n"
         "      Ctrl+Shift+C copy the image file path as text (stacks:\n"
         "             the level shown, layers: the selected one),\n"
