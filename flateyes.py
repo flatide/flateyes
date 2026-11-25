@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.27.0"
+VERSION = "1.27.1"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -1130,6 +1130,8 @@ class Viewer(object):
                                  # strip while it shows
     LEGEND_FRACTION = 1.0 / 3.0  # max image legend width: share of the
                                  # work area (height: the column's)
+    WINDOW_MIN = (800, 600)      # smallest window an image opens in (and
+                                 # an open narrows to); the work area caps it
     RULER_CORE = 0xFFFFFFFF      # plain white solid ruler, no casing
                                  # (matches floe)
     HANDLE_CASING = 0x000000B4   # selection handles, 0xRRGGBBAA
@@ -2477,7 +2479,11 @@ class Viewer(object):
         return self.animation.get_width(), self.animation.get_height()
 
     def set_initial_size(self):
-        max_w, max_h = [int(v * 0.9) for v in workarea_size()]
+        work = workarea_size()
+        max_w, max_h = [int(v * 0.9) for v in work]
+        # a small image still opens in a window of WINDOW_MIN (centered
+        # in the view), unless the screen itself is smaller
+        min_w, min_h = [min(m, v) for m, v in zip(self.WINDOW_MIN, work)]
         img_w, img_h = self.image_size()
         # A legend takes a column at the right: the image fits the width
         # it leaves, and a legend taller than the picture makes the
@@ -2492,15 +2498,16 @@ class Viewer(object):
         self.menubar.show_all()
         menu_h = self.menubar.get_preferred_height()[1]
         self.window.set_default_size(
-            max(int(img_w * scale) + 4 + legend_w, 320),
-            max(int(img_h * scale) + 4, legend_h, 240) + menu_h)
+            max(int(img_w * scale) + 4 + legend_w, min_w),
+            max(max(int(img_h * scale) + 4, legend_h) + menu_h, min_h))
 
     def keep_view_width(self, legend_before):
         """After an open: the legend column came, went or changed width
         (legend_before = its width until now).  Widen or narrow the
         window by as much, so the view keeps its size and the legend
-        gets room of its own - as far as the work area allows.  A
-        maximized, tiled or fullscreen window stays: the view gives
+        gets room of its own - as far as the work area allows, and
+        never narrower than WINDOW_MIN (the view then keeps the rest).
+        A maximized, tiled or fullscreen window stays: the view gives
         way.  "i" and Tab never resize: they only lend the column's
         room to the view."""
         delta = self.legend_width - legend_before
@@ -2518,8 +2525,9 @@ class Viewer(object):
         if delta > 0:
             target = min(width + delta,
                          max(width, int(workarea_size()[0] * 0.9)))
-        else:
-            target = max(width + delta, min(width, 320))
+        else:  # never below the opening minimum (unless already so)
+            floor = min(self.WINDOW_MIN[0], workarea_size()[0])
+            target = max(width + delta, min(width, floor))
         if target != width:
             self.resize_from = self.window.get_size()
             self.resize_target = (target, height)
