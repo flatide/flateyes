@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.27.1"
+VERSION = "1.28.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -1508,8 +1508,9 @@ class Viewer(object):
             adj.connect("value-changed", self.on_view_moved)
 
         # Legend: optional second image, or a text-defined swatch table,
-        # in a column of its own right of the view (bottom-aligned, like
-        # fe_embed's export panel), so the picture never runs under it.
+        # right beside the picture and bottom-aligned with it, like
+        # fe_embed's export panel; a column of its own right of the view
+        # is kept free for it, so the picture never runs under it.
         self.legend_pixbuf = None
         self.legend_entries = None
         self.legend_rendered = None
@@ -1517,17 +1518,22 @@ class Viewer(object):
         # Text legend rows: pixbuf swatch + Gtk.Label (no cairo, so the
         # text cannot be stamped into a pixbuf; widgets do the type).
         self.legend_labels = []   # (label, full text) for hover tooltips
+        self.legend_cells = []    # (swatch, label) per entry, in order
+        self.legend_rows = None   # entries per legend column, as laid out
         self.legend_grid = Gtk.Grid()
-        self.legend_grid.set_column_spacing(7)
-        self.legend_grid.set_row_spacing(4)
+        self.legend_grid.set_column_spacing(self.LEGEND_LABEL_GAP)
+        self.legend_grid.set_row_spacing(self.LEGEND_ROW_GAP)
         for setter in (self.legend_grid.set_margin_start,
                        self.legend_grid.set_margin_end,
                        self.legend_grid.set_margin_top,
                        self.legend_grid.set_margin_bottom):
-            setter(7)
-        # Like the note, a long swatch table scrolls inside a capped,
-        # transparent scroller (the frame keeps the dark backdrop).
+            setter(self.LEGEND_PAD)
+        # A long swatch table wraps into columns (layout_text_legend);
+        # only one too wide or too tall even so scrolls inside this
+        # capped, transparent scroller (the frame keeps the backdrop).
         self.legend_scroll = self.transparent_scroller()
+        self.legend_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,
+                                      Gtk.PolicyType.AUTOMATIC)
         self.legend_scroll.add(self.legend_grid)
         legend_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         legend_box.add(self.legend_image)
@@ -1538,29 +1544,27 @@ class Viewer(object):
         self.legend_frame.get_style_context().add_provider(
             css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.legend_frame.add(legend_box)
+        # floats over the image screen (view_area) at the margins
+        # place_legend gives it: beside the picture, or in the column
         self.legend_frame.set_halign(Gtk.Align.START)
-        self.legend_frame.set_valign(Gtk.Align.END)
-        for setter in (self.legend_frame.set_margin_start,
-                       self.legend_frame.set_margin_end,
-                       self.legend_frame.set_margin_top,
-                       self.legend_frame.set_margin_bottom):
-            setter(8)
-        self.legend_frame.show()  # its visibility lives on the column
-        # The column: a Gtk.Overlay over a spacer whose width request is
-        # the legend's width (fit_legend_column).  An overlay child adds
-        # nothing to the size request, so a tall legend never holds the
-        # window at its height - it scales down or scrolls instead.
-        self.legend_spacer = Gtk.Box()
-        self.legend_spacer.show()
-        self.legend_column = Gtk.Overlay()
-        self.legend_column.add(self.legend_spacer)
-        self.legend_column.add_overlay(self.legend_frame)
+        self.legend_frame.set_valign(Gtk.Align.START)
+        self.legend_frame.set_no_show_all(True)  # shown with the column
+        self.legend_frame.connect("size-allocate",
+                                  lambda *args: self.queue_legend_place())
+        # The column: a spacer right of the view whose width request is
+        # the legend's width plus its margins (fit_legend_column).  The
+        # frame floats as an overlay and adds nothing to the size
+        # request, so a tall legend never holds the window at its height
+        # - it wraps into columns or scales down instead.
+        self.legend_column = Gtk.Box()
         self.legend_column.set_no_show_all(True)
         self.legend_column.connect("size-allocate",
                                    self.on_legend_column_allocate)
         self.legend_width = 0       # the column's width request, 0 = none
         self.legend_fit_height = None  # column height last fitted to
         self.legend_fit_pending = None  # idle refit after an allocation
+        self.legend_place_pending = None  # idle re-place (place_legend)
+        self.legend_spot = None     # the frame's (x, y) as last placed
         # An image legend's width cap: a share of the work area, not of
         # the window, so the column keeps its width as the window resizes.
         self.legend_max_w = max(int(workarea_size()[0]
@@ -1702,16 +1706,24 @@ class Viewer(object):
         self.overlay.connect("query-tooltip", self.on_overlay_query_tooltip)
         self.overlay.connect("size-allocate", self.on_overlay_allocate)
         # The image screen: the view, then the legend's column (shown
-        # only while there is a legend to show, see fit_legend_column).
+        # only while there is a legend to show, see fit_legend_column),
+        # with the legend floating over both (place_legend).
         self.view_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.view_row.pack_start(self.overlay, True, True, 0)
         self.view_row.pack_start(self.legend_column, False, False, 0)
+        self.view_area = Gtk.Overlay()
+        self.view_area.add(self.view_row)
+        self.view_area.add_overlay(self.legend_frame)
+        # the legend steps aside for these (legend_place): follow them
+        for widget in (self.layer_frame, self.path_label):
+            for name in ("size-allocate", "map", "unmap"):
+                widget.connect(name, lambda *args: self.queue_legend_place())
         # Menu bar: the same commands as the keys, laid out for
         # discovery (build_menubar); it hides while fullscreen.
         self.menubar = self.build_menubar()
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         root_box.pack_start(self.menubar, False, False, 0)
-        root_box.pack_start(self.view_row, True, True, 0)
+        root_box.pack_start(self.view_area, True, True, 0)
         root_box.pack_start(self.browser_box, True, True, 0)
         self.window.add(root_box)
 
@@ -2024,7 +2036,7 @@ class Viewer(object):
             folder = os.path.dirname(os.path.abspath(self.path or "")) \
                 or os.getcwd()
         self.browser_active = True
-        self.view_row.hide()
+        self.view_area.hide()
         self.browser_box.set_no_show_all(False)
         self.browser_box.show_all()
         self.populate_browser(folder, select)
@@ -2035,7 +2047,7 @@ class Viewer(object):
         self.reset_thumb_work()
         self.browser_active = False
         self.browser_box.hide()
-        self.view_row.show()
+        self.view_area.show()
         self.scroll.grab_focus()  # keys go to the image view again
         self.update_title()
         self.pump_warm()   # resume any cache warming the browser paused
@@ -2485,21 +2497,32 @@ class Viewer(object):
         # in the view), unless the screen itself is smaller
         min_w, min_h = [min(m, v) for m, v in zip(self.WINDOW_MIN, work)]
         img_w, img_h = self.image_size()
-        # A legend takes a column at the right: the image fits the width
-        # it leaves, and a legend taller than the picture makes the
-        # window taller (up to the same cap).
-        legend_w, legend_h = self.fit_legend_column(max_h)
-        # Follow the image's aspect ratio so the window opens without
-        # large empty margins on either axis.
-        scale = min(float(max(max_w - legend_w, 1)) / img_w,
-                    float(max_h) / img_h, 1.0)
         # Measured before the window's show_all: with its items still
         # hidden the bar would measure 0 px and the view come out short.
         self.menubar.show_all()
         menu_h = self.menubar.get_preferred_height()[1]
+
+        def fit_scale(legend_w):
+            # Follow the image's aspect ratio so the window opens
+            # without large empty margins on either axis; a legend
+            # takes a column at the right, the image fits what it leaves.
+            return min(float(max(max_w - legend_w, 1)) / img_w,
+                       float(max_h) / img_h, 1.0)
+
+        legend_w, legend_h = self.fit_legend_column(max_h)
+        scale = fit_scale(legend_w)
+        view_h = int(img_h * scale) + 4
+        if legend_w and self.legend_pixbuf is None:
+            # A text legend wraps into columns at the picture's height,
+            # like fe_embed's export panel, instead of stretching the
+            # window; an image legend taller than the picture makes the
+            # window taller (up to the same cap).
+            view_h = max(view_h, min_h - menu_h)
+            legend_w, legend_h = self.fit_legend_column(view_h)
+            scale = fit_scale(legend_w)
         self.window.set_default_size(
             max(int(img_w * scale) + 4 + legend_w, min_w),
-            max(max(int(img_h * scale) + 4, legend_h) + menu_h, min_h))
+            max(max(view_h, legend_h) + menu_h, min_h))
 
     def keep_view_width(self, legend_before):
         """After an open: the legend column came, went or changed width
@@ -2826,6 +2849,7 @@ class Viewer(object):
         # the scroll adjustments were refreshed; safe to re-center now.
         self.apply_pending_center(allocation)
         self.update_tile()
+        self.queue_legend_place()  # the picture's edge moved
 
     @staticmethod
     def shorten_path(path):
@@ -3731,17 +3755,27 @@ class Viewer(object):
 
     LEGEND_SWATCH = (36, 14)  # swatch pixbuf size in the text legend
     LEGEND_LABEL_CHARS = 24   # labels ellipsize past this width
+    # the text legend's spacing, fe_embed's _LegendFrame at scale 1
+    LEGEND_PAD = 7            # inside the frame, around the rows
+    LEGEND_LABEL_GAP = 7      # swatch to label
+    LEGEND_ROW_GAP = 4
+    LEGEND_COLUMN_GAP = 14    # between wrapped columns
+    LEGEND_MIN_ROWS = 8       # a column keeps at least this many rows
+    LEGEND_MARGIN = 12        # picture to legend, legend to the edges
 
     def build_text_legend(self):
         """Rebuild the swatch/label rows from self.legend_entries.
         Long labels ellipsize at a fixed width instead of widening the
-        legend; hovering shows the full text (per-label tooltips)."""
+        legend; hovering shows the full text (per-label tooltips).  The
+        rows go into columns in layout_text_legend."""
         for child in self.legend_grid.get_children():
             child.destroy()
         del self.legend_labels[:]
+        del self.legend_cells[:]
+        self.legend_rows = None
         if not self.legend_entries:
             return
-        for row, entry in enumerate(self.legend_entries):
+        for entry in self.legend_entries:
             swatch = Gtk.Image.new_from_pixbuf(self.legend_swatch(entry))
             swatch.set_halign(Gtk.Align.START)
             swatch.set_valign(Gtk.Align.CENTER)
@@ -3755,9 +3789,38 @@ class Viewer(object):
             label.set_has_tooltip(True)
             label.connect("query-tooltip", self.on_legend_label_tooltip)
             self.legend_labels.append((label, entry["label"]))
-            self.legend_grid.attach(swatch, 0, row, 1, 1)
-            self.legend_grid.attach(label, 1, row, 1, 1)
+            self.legend_cells.append((swatch, label))
+        self.layout_text_legend(len(self.legend_cells))
         self.legend_grid.show_all()
+
+    def layout_text_legend(self, rows):
+        """Lay the swatch/label rows out top to bottom, then left to
+        right, rows per column (fe_embed's _LegendFrame wrapping)."""
+        if rows == self.legend_rows or not self.legend_cells:
+            return
+        self.legend_rows = rows
+        for child in self.legend_grid.get_children():
+            self.legend_grid.remove(child)   # the cells keep them alive
+        gap = self.LEGEND_COLUMN_GAP - self.LEGEND_LABEL_GAP
+        for index, (swatch, label) in enumerate(self.legend_cells):
+            col, row = divmod(index, rows)
+            swatch.set_margin_start(gap if col else 0)
+            self.legend_grid.attach(swatch, 2 * col, row, 1, 1)
+            self.legend_grid.attach(label, 2 * col + 1, row, 1, 1)
+
+    def wrap_text_legend(self, max_h):
+        """Wrap the text legend into as many columns as it takes for
+        its rows to fit max_h (the grid's height, padding included),
+        keeping at least LEGEND_MIN_ROWS per column like the export."""
+        count = len(self.legend_cells)
+        if not count:
+            return
+        row_h = max([self.LEGEND_SWATCH[1]]
+                    + [label.get_preferred_height()[1]
+                       for _, label in self.legend_cells])
+        fit = (max_h - 2 * self.LEGEND_PAD + self.LEGEND_ROW_GAP) \
+            // (row_h + self.LEGEND_ROW_GAP)
+        self.layout_text_legend(min(count, max(fit, self.LEGEND_MIN_ROWS)))
 
     def legend_label_tooltip(self, label):
         """The full text for an ellipsized legend label, else None."""
@@ -3848,12 +3911,22 @@ class Viewer(object):
         return self.meta_visible and (self.legend_pixbuf is not None
                                       or bool(self.legend_entries))
 
+    def legend_frame_size(self):
+        """The legend frame's natural (width, height), its placement
+        margins left out."""
+        frame = self.legend_frame
+        return (frame.get_preferred_width()[1] - frame.get_margin_start()
+                - frame.get_margin_end(),
+                frame.get_preferred_height()[1] - frame.get_margin_top()
+                - frame.get_margin_bottom())
+
     def fit_legend_column(self, height=None):
-        """Fit the legend into the column's height - an image legend
-        scales down, a long text legend scrolls - and the column to the
-        legend's width.  height: the column's (default: the view's,
-        which it shares).  Returns the (width, height) the legend
-        wants, margins included; (0, 0) while the column is down."""
+        """Fit the legend into the image screen's height - an image
+        legend scales down, a long text legend wraps into columns - and
+        the column to the legend's width.  height: the column's
+        (default: the view's, which it shares).  Returns the (width,
+        height) the legend wants, margins included; (0, 0) while the
+        column is down."""
         if height is None:
             height = self.overlay.get_allocated_height()
         if not self.legend_shown():
@@ -3862,27 +3935,127 @@ class Viewer(object):
             return (self.legend_width, 0)  # not laid out: planned later
         else:
             self.legend_fit_height = height
-            frame = self.legend_frame
+            margin = self.LEGEND_MARGIN
+            room_w = max(self.legend_max_w - 2 * margin, 16)
+            room_h = max(height - 2 * margin, 16)
+            frame_w, frame_h = self.legend_frame_size()
             if self.legend_pixbuf is not None:
-                # the margins and the frame's border around the picture
-                chrome_w = frame.get_preferred_width()[1] \
-                    - self.legend_image.get_preferred_width()[1]
-                chrome_h = frame.get_preferred_height()[1] \
+                # the frame's border around the picture
+                chrome_w = frame_w - self.legend_image.get_preferred_width()[1]
+                chrome_h = frame_h \
                     - self.legend_image.get_preferred_height()[1]
-                self.render_legend(max(self.legend_max_w - chrome_w, 16),
-                                   max(height - chrome_h, 16))
+                self.render_legend(max(room_w - chrome_w, 16),
+                                   max(room_h - chrome_h, 16))
             else:
-                chrome_h = frame.get_preferred_height()[1] \
+                chrome_w = frame_w - self.legend_scroll.get_preferred_width()[1]
+                chrome_h = frame_h \
                     - self.legend_scroll.get_preferred_height()[1]
-                self.fit_overlay_scroll(self.legend_scroll, self.legend_grid,
-                                        max(height - chrome_h, 40),
-                                        pass_through=False)
-            want = (frame.get_preferred_width()[1],
-                    frame.get_preferred_height()[1])
+                self.wrap_text_legend(room_h - chrome_h)
+                self.fit_legend_scroll(max(room_w - chrome_w, 40),
+                                       max(room_h - chrome_h, 40))
+            frame_w, frame_h = self.legend_frame_size()
+            want = (frame_w + 2 * margin, frame_h + 2 * margin)
         if want[0] != self.legend_width:
             self.legend_width = want[0]
-            self.legend_spacer.set_size_request(want[0], -1)
+            self.legend_column.set_size_request(want[0], -1)
         return want
+
+    def fit_legend_scroll(self, max_w, max_h):
+        """The text legend's scroller at the wrapped grid's natural
+        size, capped at max_w x max_h: only a legend that does not fit
+        even in columns scrolls (room left for the bar that shows)."""
+        w_nat = self.legend_grid.get_preferred_width()[1]
+        h_nat = self.legend_grid.get_preferred_height()[1]
+        bar = 14
+        over_w = w_nat > max_w
+        over_h = h_nat + (bar if over_w else 0) > max_h
+        request = (min(w_nat + (bar if over_h else 0), max_w),
+                   min(h_nat + (bar if over_w else 0), max_h))
+        if self.fit_requested.get(self.legend_scroll) != request:
+            self.fit_requested[self.legend_scroll] = request
+            self.legend_scroll.set_size_request(*request)
+
+    def queue_legend_place(self):
+        """Re-place the legend after this allocation (see place_legend)."""
+        if self.legend_place_pending is None \
+                and self.legend_column.get_visible():
+            self.legend_place_pending = GLib.idle_add(
+                self.on_legend_place_idle)
+
+    def on_legend_place_idle(self):
+        self.legend_place_pending = None
+        self.place_legend()
+        return False
+
+    def legend_place(self):
+        """Where the legend frame goes on the image screen (view_area
+        coordinates): LEGEND_MARGIN right of the picture as shown,
+        bottom-aligned LEGEND_MARGIN above its bottom edge - top-aligned
+        below its top when the legend is the taller - like fe_embed's
+        export panel.  A picture reaching the view's right edge (zoomed
+        in) pushes the legend into its column, so the two never
+        overlap; so does a legend that would cover the view's scrollbar
+        or the layer panel / path readout at the right."""
+        margin = self.LEGEND_MARGIN
+        area = self.view_area.get_allocation()
+        frame_w, frame_h = self.legend_frame_size()
+        viewport = self.scroll.get_child()
+        spot = viewport.translate_coordinates(self.view_area, 0, 0) \
+            if viewport is not None else None
+        view_spot = self.overlay.translate_coordinates(self.view_area, 0, 0)
+        if not spot or not view_spot:
+            return None
+        vx, vy = spot[-2:]
+        vp_w = viewport.get_allocated_width()
+        vp_h = viewport.get_allocated_height()
+        view_right = view_spot[-2] + self.overlay.get_allocated_width()
+        if self.rendered_size is not None:
+            rend_w, rend_h = self.rendered_size
+            origin = self.image_origin()
+            off_x, off_y = self.scroll_offset()
+            right = min(vp_w, origin[0] + rend_w - off_x)
+            top = max(0, origin[1] - off_y)
+            bottom = min(vp_h, origin[1] + rend_h - off_y)
+        else:
+            right, top, bottom = vp_w, 0, vp_h
+        x = vx + right + margin
+        if right >= vp_w or x + frame_w + margin > area.width:
+            x = view_right + margin
+        top, bottom = vy + top, vy + bottom
+        if frame_h + 2 * margin <= bottom - top:
+            y = bottom - margin - frame_h
+        else:
+            y = top + margin
+        y = max(0, min(y, area.height - margin - frame_h))
+        if x < view_right:
+            rect = (x, y, x + frame_w, y + frame_h)
+            # a scrollbar beside the viewport (not overlaid), the
+            # layer panel and the path readout stay uncovered
+            blockers = [(vx + vp_w, 0, view_right, area.height)]
+            for widget in (self.layer_frame, self.path_label):
+                at = widget.translate_coordinates(self.view_area, 0, 0) \
+                    if widget.get_mapped() else None
+                if at:
+                    blockers.append((at[-2], at[-1],
+                                     at[-2] + widget.get_allocated_width(),
+                                     at[-1] + widget.get_allocated_height()))
+            for bx0, by0, bx1, by1 in blockers:
+                if bx0 < bx1 and by0 < by1 and bx0 < rect[2] \
+                        and rect[0] < bx1 and by0 < rect[3] \
+                        and rect[1] < by1:
+                    x = view_right + margin
+                    break
+        return (int(max(0, x)), int(y))
+
+    def place_legend(self):
+        if not self.legend_frame.get_visible():
+            return
+        spot = self.legend_place()
+        if spot is None or spot == self.legend_spot:
+            return
+        self.legend_spot = spot
+        self.legend_frame.set_margin_start(spot[0])
+        self.legend_frame.set_margin_top(spot[1])
 
     def on_legend_column_allocate(self, widget, allocation):
         # Refit right after the allocation, not inside it: GTK drops a
@@ -3921,7 +4094,7 @@ class Viewer(object):
 
         def grab():
             # the view and the legend's column (when up) side by side
-            alloc = (self.view_row if self.legend_column.get_visible()
+            alloc = (self.view_area if self.legend_column.get_visible()
                      else self.overlay).get_allocation()
             pixbuf = Gdk.pixbuf_get_from_window(win, alloc.x, alloc.y,
                                                 alloc.width, alloc.height)
@@ -4127,9 +4300,12 @@ class Viewer(object):
             self.legend_image.set_visible(self.legend_pixbuf is not None)
             self.legend_scroll.set_visible(self.legend_pixbuf is None)
             self.legend_column.show()
+            self.legend_frame.show()
         else:
             self.legend_column.hide()
+            self.legend_frame.hide()
         self.fit_legend_column()
+        self.queue_legend_place()
 
     @staticmethod
     def transparent_scroller():
@@ -4159,11 +4335,11 @@ class Viewer(object):
         self.fit_overlay_scroll(self.note_scroll, self.note_label,
                                 max(int(alloc.height * 0.5), 60))
 
-    def fit_overlay_scroll(self, scroll, content, max_h, pass_through=True):
-        """Give one info scroller its content's natural size up to
-        max_h.  pass_through: the scroller is an overlay on the view,
-        which stops passing events through while capped, so the wheel
-        scrolls the content there instead of the image."""
+    def fit_overlay_scroll(self, scroll, content, max_h):
+        """Give one info scroller (an overlay on the view) its content's
+        natural size up to max_h.  It stops passing events through while
+        capped, so the wheel scrolls the content there instead of the
+        image."""
         if scroll.get_visible():
             w_nat = content.get_preferred_width()[1]
             h_nat = content.get_preferred_height_for_width(w_nat)[1]
@@ -4176,8 +4352,6 @@ class Viewer(object):
                 scroll.set_size_request(*request)
         else:
             overflow = False  # hidden: pass through
-        if not pass_through:
-            return
         try:
             self.overlay.set_overlay_pass_through(scroll, not overflow)
         except AttributeError:  # GTK < 3.18: overlays take events anyway
@@ -7704,6 +7878,7 @@ class Viewer(object):
             self.rescale(allocation)
         self.update_tile()  # a larger window shows more of the image
         self.update_view_overlays()
+        self.queue_legend_place()
 
     def request_quit(self):
         if self.confirm_unsaved():
@@ -8479,13 +8654,15 @@ def usage(stream):
         "                            forwarding to a running viewer, and\n"
         "                            later runs without it still go to the\n"
         "                            primary instance, never to this window\n"
-        "  -l, --legend LEGEND_FILE  show LEGEND_FILE in a column right of\n"
-        "                            the image, never over it (the window\n"
-        "                            widens for it).  An image file shows\n"
-        "                            as-is (scaled down to fit)\n"
-        "                            for this request only; any other\n"
-        "                            file is a text legend definition\n"
-        "                            drawn as swatch + label rows, one\n"
+        "  -l, --legend LEGEND_FILE  show LEGEND_FILE right beside the\n"
+        "                            image, bottom-aligned, never over it\n"
+        "                            (the window widens for it; zoomed in,\n"
+        "                            it keeps a column at the right).  An\n"
+        "                            image file shows as-is (scaled down\n"
+        "                            to fit) for this request only; any\n"
+        "                            other file is a text legend definition\n"
+        "                            drawn as swatch + label rows (wrapped\n"
+        "                            into columns when long), one\n"
         "                            entry per line (\"#\" comments):\n"
         "                              box COLOR [STYLE] LABEL...\n"
         "                              line COLOR [STYLE] LABEL...\n"
