@@ -153,6 +153,7 @@ mkdir -p "$B"
 mv "$WORK/runtime" "$B/runtime"
 mv "$WORK/licenses" "$B/licenses"
 cp "$REPO/flateyes.py" "$B/flateyes.py"
+cp "$REPO/LICENSE" "$B/LICENSE"
 
 cat > "$B/flateyes" <<'EOF'
 #!/bin/sh
@@ -283,6 +284,7 @@ flateyes.py 업데이트
 
 오픈소스 라이선스
 -----------------
+flateyes 자체는 BSD 3-Clause 라이선스입니다 (LICENSE 파일).
 runtime/ 에 포함된 각 패키지의 라이선스 전문은 licenses/ 폴더에
 들어 있으며(INDEX.tsv: 이름·버전·라이선스·폴더), 뷰어의
 Help > Open Source Licenses 메뉴에서도 볼 수 있습니다.

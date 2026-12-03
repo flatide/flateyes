@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.28.0"
+VERSION = "1.28.1"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -7276,7 +7276,7 @@ class Viewer(object):
                Gtk.get_minor_version(), Gtk.get_micro_version()))
         # Plain text on purpose: a website link cannot open anything on
         # the closed network, so the URL is only shown, not clickable.
-        dialog.set_copyright("2026 FLATIDE LC.\nhttp://flatide.com")
+        dialog.set_copyright("2026 FLATIDE Inc.\nhttp://flatide.com")
         dialog.run()
         dialog.destroy()
         self.restore_focus()

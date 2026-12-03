@@ -965,3 +965,10 @@ GdkPixbuf가 지원하는 모든 포맷: JPEG(EXIF 회전 자동 적용), PNG, G
   100% 이상의 배율은 정수(200%, 300% …)로만 움직이므로 모든 픽셀이 같은
   크기의 정사각형이 된다 (스택에서 레벨이 바뀌며 확대되는 경우도 같다).
   100% 미만으로 축소할 때는 계단 현상을 막기 위해 부드럽게 그린다.
+
+## 라이선스
+
+BSD 3-Clause License. [`LICENSE`](LICENSE) 참고.
+
+포터블 번들(`make_portable.sh`)에 함께 들어가는 Python·GTK3 런타임 패키지의 라이선스는
+번들의 `licenses/` 폴더에 있으며, 뷰어의 Help > Open Source Licenses 메뉴에서도 볼 수 있다.
