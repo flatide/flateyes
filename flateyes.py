@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.28.2"
+VERSION = "1.29.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -4214,10 +4214,13 @@ class Viewer(object):
             else:
                 pos = next(i for i, a in enumerate(self.annotations)
                            if a is selected)
-                text = ("selected %d/%d: %s  (arrows move, e edit,"
+                kind = selected["kind"]
+                edits = "e edit" if kind == "text" else "e resize" \
+                    if kind == "ruler" else "e resize, Shift+E style"
+                text = ("selected %d/%d: %s  (arrows move, %s,"
                         " Delete removes, Esc done)"
                         % (len(self.annotations) - pos,
-                           len(self.annotations), selected["kind"]))
+                           len(self.annotations), kind, edits))
         elif self.ruler_active:
             text = "ruler: click two points  (snap %s: m toggles; " \
                 "Esc ends)" % ("on" if self.snap_enabled else "off")
@@ -5693,7 +5696,6 @@ class Viewer(object):
 
         bgcheck.connect("toggled", sync_bg_widgets)
         sync_bg_widgets()
-        hexes = [hex_ for _, hex_ in self.PALETTE]
         # Live preview: the entered text tracks the chosen size, text
         # color and backdrop settings.  A buffer tag re-applied on every
         # change works on any GTK3, unlike the 3.20+ "textview" CSS node
@@ -5705,11 +5707,10 @@ class Viewer(object):
         def apply_preview(*args):
             buf = view.get_buffer()
             preview_tag.props.size_points = spin.get_value()
-            preview_tag.props.foreground = \
-                hexes[max(text_combo.get_active(), 0)]
+            preview_tag.props.foreground = self.combo_color(text_combo)
             if bgcheck.get_active():
                 rgba = Gdk.RGBA()
-                rgba.parse(hexes[max(bg_combo.get_active(), 0)])
+                rgba.parse(self.combo_color(bg_combo))
                 rgba.alpha = 1.0 if opaque.get_active() else 0.35
                 preview_tag.props.background_rgba = rgba
                 preview_tag.props.background_set = True
@@ -5749,9 +5750,9 @@ class Viewer(object):
         confirmed = dialog.run() == Gtk.ResponseType.OK
         text = editable.get_text().strip()
         size = int(spin.get_value())
-        text_color = hexes[max(text_combo.get_active(), 0)]
+        text_color = self.combo_color(text_combo)
         bg = bgcheck.get_active()
-        bg_color = hexes[max(bg_combo.get_active(), 0)]
+        bg_color = self.combo_color(bg_combo)
         bg_opaque = opaque.get_active()
         dialog.destroy()
         self.restore_focus()
@@ -5907,10 +5908,22 @@ class Viewer(object):
         return swatch
 
     def color_combo(self, active):
-        """Palette dropdown: a swatch pixbuf next to each color name."""
-        store = Gtk.ListStore(GdkPixbuf.Pixbuf, str)
+        """Palette dropdown: a swatch pixbuf next to each color name.  A
+        color outside the palette (from metadata or a --color option)
+        gets a row of its own, so an edit dialog keeps it as it is
+        instead of falling back to the first palette entry.  Read the
+        choice back with combo_color."""
+        store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, str)
         for name, hex_ in self.PALETTE:
-            store.append([self.color_swatch(hex_), name])
+            store.append([self.color_swatch(hex_), name, hex_])
+        hexes = [hex_ for _, hex_ in self.PALETTE]
+        if active not in hexes and active and active.startswith("#") \
+                and len(active) == 7:
+            try:
+                store.append([self.color_swatch(active), active, active])
+                hexes.append(active)
+            except ValueError:
+                pass  # not hex after all: the palette default stands
         combo = Gtk.ComboBox(model=store)
         swatch_cell = Gtk.CellRendererPixbuf()
         combo.pack_start(swatch_cell, False)
@@ -5918,28 +5931,91 @@ class Viewer(object):
         name_cell = Gtk.CellRendererText()
         combo.pack_start(name_cell, True)
         combo.add_attribute(name_cell, "text", 1)
-        hexes = [hex_ for _, hex_ in self.PALETTE]
         combo.set_active(hexes.index(active) if active in hexes else 0)
         return combo
 
-    def ask_draw_shape(self):
+    def combo_color(self, combo):
+        """The "#RRGGBB" a color_combo shows."""
+        it = combo.get_active_iter()
+        if it is None:
+            return self.PALETTE[0][1]
+        return combo.get_model()[it][2]
+
+    # Style fields of a drawn shape as the "style" undo op records them;
+    # None = absent (the default: outline on, no fill, halo on, ...).
+    SHAPE_STYLE_KEYS = ("kind", "color", "outline", "fill", "fill_alpha",
+                        "fill_pat", "width", "dash", "casing")
+
+    @classmethod
+    def shape_style(cls, anno):
+        return dict((key, anno.get(key)) for key in cls.SHAPE_STYLE_KEYS)
+
+    @staticmethod
+    def apply_shape_style(anno, style):
+        for key, value in style.items():
+            if value is None:
+                anno.pop(key, None)
+            else:
+                anno[key] = value
+
+    @staticmethod
+    def shape_kinds_for(anno):
+        """Kinds an existing shape can turn into without new geometry:
+        box <-> ellipse (two corners), path <-> polygon (a polygon needs
+        three points); a line stays a line."""
+        kind = anno["kind"]
+        if kind in ("box", "ellipse"):
+            return ("box", "ellipse")
+        if kind in ("path", "polygon"):
+            return ("path", "polygon") if len(anno["points"]) >= 3 \
+                else ("path",)
+        return (kind,)
+
+    def ask_draw_shape(self, edit=None):
         """"d": the one shape-drawing dialog — pick box/ellipse/line plus
         the style (outline color, box/ellipse interior fill), OK starts
         the drawing mode.  Texts pick their own colors in the "t" dialog;
-        the ruler keeps its fixed color."""
+        the ruler keeps its fixed color.  With edit (a selected shape,
+        Shift+E) the same dialog restyles that shape instead: it opens
+        on the shape's own style, offers only the kinds its geometry
+        allows, and OK records one undoable "style" op; the drawing
+        defaults stay as they are."""
         if self.pixbuf is None:
             return  # animations are shown unscaled and unannotated
-        dialog = Gtk.Dialog(title="Draw", transient_for=self.window,
-                            modal=True)
+        dialog = Gtk.Dialog(title="Edit Shape" if edit else "Draw",
+                            transient_for=self.window, modal=True)
         self.cancel_on_escape(dialog)
         dialog.set_keep_above(True)  # stay over a fullscreen parent
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
         dialog.add_button("OK", Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.OK)
-        current = self.anno_tool \
-            if self.anno_tool in ("box", "ellipse", "line", "path",
-                                  "polygon") \
-            else self.anno_shape
+        if edit is not None:
+            kinds = self.shape_kinds_for(edit)
+            filled = edit["kind"] in ("box", "ellipse", "polygon") \
+                and bool(edit.get("fill"))
+            init = {"kind": edit["kind"],
+                    "color": edit.get("color", self.DEFAULT_LINE),
+                    "outline": edit.get("outline", True),
+                    "fill": filled,
+                    "fill_color": edit["fill"] if filled
+                    else self.anno_fill_color,
+                    "fill_alpha": edit.get("fill_alpha", 89) if filled
+                    else self.anno_fill_alpha,
+                    "width": edit.get("width", 1),
+                    "dash": edit.get("dash", 0),
+                    "casing": edit.get("casing", True)}
+        else:
+            kinds = ("box", "ellipse", "line", "path", "polygon")
+            init = {"kind": self.anno_tool
+                    if self.anno_tool in kinds else self.anno_shape,
+                    "color": self.anno_line_color,
+                    "outline": self.anno_outline,
+                    "fill": self.anno_fill,
+                    "fill_color": self.anno_fill_color,
+                    "fill_alpha": self.anno_fill_alpha,
+                    "width": self.anno_line_width,
+                    "dash": self.anno_line_dash,
+                    "casing": self.anno_casing}
         shape_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                             spacing=10)
         radios = {}
@@ -5947,17 +6023,18 @@ class Viewer(object):
         for kind in ("box", "ellipse", "line", "path", "polygon"):
             radio = Gtk.RadioButton.new_with_label_from_widget(group, kind)
             group = group if group is not None else radio
-            radio.set_active(kind == current)
+            radio.set_active(kind == init["kind"])
+            radio.set_sensitive(kind in kinds)
             radios[kind] = radio
             shape_row.pack_start(radio, False, False, 0)
-        line_combo = self.color_combo(self.anno_line_color)
-        fill_combo = self.color_combo(self.anno_fill_color)
+        line_combo = self.color_combo(init["color"])
+        fill_combo = self.color_combo(init["fill_color"])
         use_outline = Gtk.CheckButton(label="use")
-        use_outline.set_active(self.anno_outline)
+        use_outline.set_active(init["outline"])
         use_fill = Gtk.CheckButton(label="use")
-        use_fill.set_active(self.anno_fill)
+        use_fill.set_active(init["fill"])
         alpha_spin = Gtk.SpinButton.new_with_range(1, 100, 5)
-        alpha_spin.set_value(round(self.anno_fill_alpha * 100 / 255))
+        alpha_spin.set_value(round(init["fill_alpha"] * 100 / 255))
         alpha_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                             spacing=4)
         alpha_box.pack_start(alpha_spin, False, False, 0)
@@ -5968,13 +6045,16 @@ class Viewer(object):
         # Stroke style for lines and box/ellipse outlines.
         width_label = Gtk.Label(label="width (px)")
         width_spin = Gtk.SpinButton.new_with_range(1, 8, 1)
-        width_spin.set_value(self.anno_line_width)
+        width_spin.set_value(init["width"])
         type_combo = Gtk.ComboBoxText()
         for name in ("solid", "dashed", "dotted"):
             type_combo.append_text(name)
-        type_combo.set_active(self.anno_line_dash)
+        type_combo.set_active(init["dash"])
         halo_check = Gtk.CheckButton(label="black halo")
-        halo_check.set_active(self.anno_casing)
+        halo_check.set_active(init["casing"])
+        # widget readings as opened: an untouched control keeps the
+        # shape's stored value (the % opacity spin rounds the alpha)
+        alpha_shown = alpha_spin.get_value()
 
         def sync_style_widgets(*args):
             # A line/path always draws with the line color: its fill and
@@ -6026,21 +6106,29 @@ class Viewer(object):
         box.pack_start(grid, False, False, 0)
         dialog.show_all()
         confirmed = dialog.run() == Gtk.ResponseType.OK
-        hexes = [hex_ for _, hex_ in self.PALETTE]
         shape = next(kind for kind, radio in radios.items()
                      if radio.get_active())
-        line_color = hexes[max(line_combo.get_active(), 0)]
-        fill_color = hexes[max(fill_combo.get_active(), 0)]
+        line_color = self.combo_color(line_combo)
+        fill_color = self.combo_color(fill_combo)
         outline_on = use_outline.get_active()
         fill_on = use_fill.get_active()
-        fill_alpha = max(1, min(int(round(
-            alpha_spin.get_value() * 255 / 100)), 255))
+        fill_alpha = init["fill_alpha"] \
+            if alpha_spin.get_value() == alpha_shown \
+            else max(1, min(int(round(
+                alpha_spin.get_value() * 255 / 100)), 255))
         line_width = int(width_spin.get_value())
         line_dash = max(type_combo.get_active(), 0)
         halo_on = halo_check.get_active()
         dialog.destroy()
         self.restore_focus()
         if not confirmed:
+            return
+        if edit is not None:
+            self.restyle_shape(edit, {
+                "kind": shape, "color": line_color, "outline": outline_on,
+                "fill": fill_color if fill_on else None,
+                "fill_alpha": fill_alpha, "width": line_width,
+                "dash": line_dash, "casing": halo_on})
             return
         self.anno_shape = shape
         self.anno_line_color = line_color
@@ -6053,6 +6141,52 @@ class Viewer(object):
         self.anno_fill_alpha = fill_alpha
         # set_anno_tool shows the mode+style as a persistent toast
         self.set_anno_tool(shape)
+
+    def restyle_shape(self, anno, chosen):
+        """Apply the Edit Shape dialog's choices to anno as one undoable
+        "style" op.  Fields are stored the way a freshly drawn shape
+        stores them (outline/halo only when off, fill only on a
+        box/ellipse/polygon); a fill pattern from metadata rides along
+        while the fill stays on."""
+        old = self.shape_style(anno)
+        new = {"kind": chosen["kind"], "color": chosen["color"],
+               "outline": None, "fill": None, "fill_alpha": None,
+               "fill_pat": None, "width": chosen["width"],
+               "dash": chosen["dash"],
+               "casing": None if chosen["casing"] else False}
+        if chosen["kind"] in ("box", "ellipse", "polygon"):
+            if not chosen["outline"]:
+                new["outline"] = False
+            if chosen["fill"]:
+                new["fill"] = chosen["fill"]
+                new["fill_alpha"] = chosen["fill_alpha"]
+                new["fill_pat"] = old["fill_pat"]
+        # an absent width/dash reads as 1 px solid: no change to record
+        for key, default in (("width", 1), ("dash", 0)):
+            if old[key] is None and new[key] == default:
+                new[key] = None
+        if new == old:
+            return
+        self.apply_shape_style(anno, new)
+        self.anno_undo.append(("style", anno, (old, new)))
+        del self.anno_redo[:]
+        self.anno_rev += 1
+        self.update_anno_overlay()
+        self.update_dirty()
+        self.update_mode_toast()  # the kind may have changed
+
+    def edit_selection_style(self):
+        """Shift+E with a selection: the Edit Shape dialog for a drawn
+        shape; a text's own dialog already holds its style."""
+        anno = self.valid_selection()
+        if anno is None:
+            return
+        if anno["kind"] == "text":
+            self.ask_annotation_text(anno["at"], edit=anno)
+        elif anno["kind"] == "ruler":
+            self.show_toast("a ruler has no style to edit")
+        else:
+            self.ask_draw_shape(edit=anno)
 
     def on_text_entry_key(self, entry, event, state):
         """Hangul composition for the annotation text entry."""
@@ -6352,6 +6486,8 @@ class Viewer(object):
                                           point[1] + sign * dy))
         elif action == "edit":              # text reworded/restyled
             self.apply_text_fields(anno, extra[0] if invert else extra[1])
+        elif action == "style":             # shape restyled (Shift+E)
+            self.apply_shape_style(anno, extra[0] if invert else extra[1])
         elif (action == "add") == invert:   # take the annotation out
             if anno in self.annotations:
                 self.annotations.remove(anno)
@@ -7302,6 +7438,8 @@ class Viewer(object):
         flat = lambda: image() and not self.stack_mode    # noqa: E731
         stack = lambda: image() and self.stack_mode       # noqa: E731
         picked = lambda: image() and self.valid_selection() is not None
+        styled = lambda: picked() \
+            and self.valid_selection()["kind"] != "ruler"  # noqa: E731
         drawn = lambda: image() and bool(self.annotations)  # noqa: E731
         single = lambda: flat() and not self.layer_mode    # noqa: E731
         layered = lambda: image() and self.layer_mode      # noqa: E731
@@ -7335,6 +7473,7 @@ class Viewer(object):
                 ("Select _Next Annotation", "s", None, drawn),
                 ("Select Pre_vious Annotation", "<Shift>s", None, drawn),
                 ("_Edit Selection", "e", None, picked),
+                ("Edit Selection St_yle...", "<Shift>e", None, styled),
                 ("_Delete Selection", "Delete", None, picked),
                 None,
                 ("_Copy View", "<Control>c", None, image),
@@ -7571,6 +7710,7 @@ class Viewer(object):
             ("s / Shift+S", "select, newest first / backwards"),
             ("arrows,  Shift+arrows", "move the selection by 1 / 10 px"),
             ("e", "resize anchors, or the text dialog again"),
+            ("Shift+E", "style of the selected shape: color, line, fill"),
             ("Delete / BackSpace", "delete the selection"),
             ("u / y", "undo / redo"),
         )),
@@ -8026,6 +8166,9 @@ class Viewer(object):
                 self.enter_browser(select=self.path)
         elif key in ("d", "D"):
             self.ask_draw_shape()   # shape + style dialog starts the mode
+        elif key in ("e", "E") and shift \
+                and self.valid_selection() is not None:
+            self.edit_selection_style()  # color/line/fill dialog
         elif key in ("e", "E") and self.valid_selection() is not None:
             self.edit_selection()   # resize anchors / the text dialog
         elif key in ("t", "T"):

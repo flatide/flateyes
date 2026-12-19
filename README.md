@@ -304,6 +304,15 @@ line red    dashed metal route
   조절하고, `Esc`는 전체 이동으로 한 단계 돌아온다. 텍스트는 기존
   내용·크기·색·배경이 채워진 입력 대화상자가 다시 열려 세밀하게 수정할 수
   있다. 수정도 `u`/`y`로 되돌릴 수 있다.
+- 선택 중 `Shift+E`: 도형 속성 수정 — 선택한 도형의 현재 속성이 채워진
+  "Edit Shape" 대화상자(`d`와 같은 구성)가 열려 선/외곽선 색, 채우기(사용
+  여부·색·불투명도), 굵기, 선 종류, 검은 테두리(halo)를 바꿀 수 있다. 같은
+  꼭짓점으로 그릴 수 있는 종류로는 바꿀 수도 있다 (box ↔ ellipse,
+  path ↔ polygon — polygon은 꼭짓점 3개 이상). 팔레트에 없는 색(메타데이터나
+  `--color`로 지정한 `#RRGGBB`)은 목록에 따로 표시되어 건드리지 않으면 그대로
+  유지되고, 패턴 채우기도 채우기를 끄지 않는 한 유지된다. 한 번의 수정이 `u`/`y`
+  한 단계이며, `d`로 그릴 때의 기본 스타일은 바뀌지 않는다. 텍스트는 `e`와
+  같은 입력 대화상자가 열리고, 측정(ruler)은 고정 색이라 수정할 속성이 없다.
 - `u`/`y`: 실행 취소/다시 실행 — `u`가 최신 주석부터 하나씩 지우고 `y`가 되살린다.
   파일에서 복원된 주석도 똑같이 지울 수 있다. 모드 종료는 `Esc`
   (`t`/`r`은 재입력으로도 종료).
@@ -896,7 +905,7 @@ sudo -u tduser DISPLAY=:1 XAUTHORITY=/home/tduser/.Xauthority \
 | 메뉴 | 항목 |
 |---|---|
 | File | Open... (`Ctrl+O`, 파일 선택 대화상자 — `.tds`는 스택으로 열림), Thumbnail Browser (`b`), Parent Folder (`BackSpace`, 브라우저에서), Compare Selected (`c`, 브라우저에서 고른 이미지들을 레이어로), Previous/Next Image (`,` `.`), Save Annotations (`Ctrl+S`), Save View As... (`Ctrl+Shift+S`), Quit (`q`) |
-| Edit | Undo/Redo (`u` `y`), Select Next/Previous Annotation (`s` `Shift+S`), Edit Selection (`e`), Delete Selection (`Delete`), Copy View (`Ctrl+C`), Copy Path (`Ctrl+Shift+C`) |
+| Edit | Undo/Redo (`u` `y`), Select Next/Previous Annotation (`s` `Shift+S`), Edit Selection (`e`), Edit Selection Style (`Shift+E`), Delete Selection (`Delete`), Copy View (`Ctrl+C`), Copy Path (`Ctrl+Shift+C`) |
 | View | Zoom In/Out (`+` `-`), Actual Size (`0`), Fit to Window (`f`), Fullscreen (`F11`/`Enter`), Legend and Note (`i`), Key Help and Readouts (`?`), All Overlays (`Tab`), Highlight Shapes (`h`), Next/Previous Level (`]` `[`), Level Outline (`o`) |
 | Annotate | Ruler (`r`), Ruler Edge Snap (`m`), Draw Shape... (`d`), Text (`t`), Note... (`n`), Set PPU... (`p`) |
 | Layers | Add Layers... (`Ctrl+L`), Layer Panel (`l`), Select Upper/Lower Layer (`]` `[`), Increase/Decrease Opacity (`}` `{`), Move Layer (`a`), Center Layer, Remove Layer, Show Differences (`x`), Next/Previous Difference (`g` `Shift+G`), Save Composite... |
@@ -934,7 +943,7 @@ sudo -u tduser DISPLAY=:1 XAUTHORITY=/home/tduser/.Xauthority \
 | `d` | 도형 그리기 — 대화상자에서 도형 종류(box/ellipse/line/path/polygon)와 외곽선(use·색)·검은 테두리(black halo)·박스/타원/폴리곤 채우기(use·색·% opacity)·선 스타일(굵기 1~8px, solid/dashed/dotted — 라인·윤곽선 공통)을 고르면 그리기 모드가 시작된다 (`Shift` 클릭은 정사각형·정원·수평/수직/45°, 종료는 `Esc`). path/polygon은 클릭마다 꼭짓점을 추가하고 더블클릭/`Enter`로 확정(폴리곤은 3점 이상, 첫 점으로 닫힘), 그리던 중 `Esc`는 취소. 윤곽선·채우기 중 하나는 항상 켜져 있으며 텍스트 스타일은 `t` 대화상자에서 별도 선택 |
 | `t` | 텍스트 주석 — 클릭 위치에 입력, 폰트 크기·글자 색·배경(사용/색/불투명)을 대화상자에서 직접 선택 (실시간 미리보기, 도형 설정과 별개) |
 | `n` | 노트 — 이미지 전체에 대한 메모 입력/수정. 위치·크기·색상이 없고 좌상단(키 안내가 보이면 그 아래)에 정보 칩으로 고정 표시된다. 내용을 비우고 OK 하면 제거, `Ctrl+S`로 주석과 함께 저장 |
-| `s` / `Shift+s` | 주석 선택 순회 (최신부터 / 반대 방향) — 선택 중에는 방향키가 주석을 이동(`Shift`+방향키는 10px)하고 `e`가 수정(도형은 크기 조절 앵커 순회, 텍스트는 입력 대화상자 재열기), `Delete`/`BackSpace`가 삭제, `Esc`가 해제한다. 이동·수정·삭제도 `u`/`y`로 되돌릴 수 있다 |
+| `s` / `Shift+s` | 주석 선택 순회 (최신부터 / 반대 방향) — 선택 중에는 방향키가 주석을 이동(`Shift`+방향키는 10px)하고 `e`가 수정(도형은 크기 조절 앵커 순회, 텍스트는 입력 대화상자 재열기), `Shift+E`가 도형 속성(색·채우기·굵기·선 종류) 수정, `Delete`/`BackSpace`가 삭제, `Esc`가 해제한다. 이동·수정·삭제도 `u`/`y`로 되돌릴 수 있다 |
 | `u` / `y` | 주석 실행 취소 / 다시 실행 — `u`가 최신 주석부터 하나씩 지우고(파일에서 복원된 주석 포함) `y`가 되살린다. 새 주석을 그리면 다시 실행 이력은 사라진다 |
 | `h` | 도형 강조 토글 — box/ellipse/line/path/polygon의 선을 2px 굵게, halo를 형광 녹색으로 표시해 눈에 띄게 한다 (텍스트·ruler 제외, 표시 효과일 뿐 저장 데이터는 그대로) |
 | `Ctrl+C` | 보이는 화면을 클립보드에 복사 — 이미지와 함께 지금 보이는 주석·측정선(ruler)·diff 표시·노트·다음 레벨 외곽선·legend가 화면 그대로 들어간다(legend 열이 보이면 캡처 폭이 그만큼 넓어짐, `i`·`Tab` 토글 반영). 뷰어 조작용 표시(키 안내·배율/경로 상태·레이어 패널·스냅 표시·토스트)는 자동으로 빠진다. 뷰어가 selection을 직접 서비스하므로(클립보드 매니저에 이관하면 원격 X 환경에서 이미지 타깃이 유실될 수 있음) 복사본은 뷰어가 떠 있는 동안 유효하다 |
