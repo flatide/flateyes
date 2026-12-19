@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.29.0"
+VERSION = "1.30.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -1519,6 +1519,9 @@ class Viewer(object):
         # text cannot be stamped into a pixbuf; widgets do the type).
         self.legend_labels = []   # (label, full text) for hover tooltips
         self.legend_cells = []    # (swatch, label) per entry, in order
+        # per entry (swatch image, label, swatch pixbuf, entry): what
+        # sync_legend_layers dims while the legend lists the layers
+        self.legend_items = []
         self.legend_rows = None   # entries per legend column, as laid out
         self.legend_grid = Gtk.Grid()
         self.legend_grid.set_column_spacing(self.LEGEND_LABEL_GAP)
@@ -2998,6 +3001,7 @@ class Viewer(object):
         for child in self.layer_grid.get_children():
             child.destroy()
         self.layer_frame.hide()
+        self.sync_legend_layers()   # the entries read as plain again
 
     def leave_layer_mode(self):
         """Back to the base image alone, once the others are removed.
@@ -3151,7 +3155,9 @@ class Viewer(object):
         return "offset %+d, %+d px" % (dx, dy)
 
     def sync_layer_panel(self):
-        """Mirror the layer state in the panel widgets."""
+        """Mirror the layer state in the panel widgets (and the legend,
+        when it lists the layers)."""
+        self.sync_legend_layers()
         if not self.layer_mode or len(self.layer_rows) != len(self.layers):
             return
         self.layer_syncing = True
@@ -3198,8 +3204,7 @@ class Viewer(object):
             self.layer_syncing = False
 
     def apply_layer_panel_visibility(self):
-        self.layer_frame.set_visible(self.layer_mode
-                                     and self.layer_panel_visible)
+        self.layer_frame.set_visible(self.layer_panel_shown())
         self.fit_layer_panel()
 
     def fit_layer_panel(self, alloc=None):
@@ -3228,6 +3233,10 @@ class Viewer(object):
     def toggle_layer_panel(self):
         if not self.layer_mode:
             self.show_toast("no layers: Ctrl+L stacks images over this one")
+            return
+        if self.legend_lists_layers():
+            self.show_toast("the legend lists the layers: click an entry"
+                            " to show / hide it")
             return
         self.layer_panel_visible = not self.layer_panel_visible
         self.apply_layer_panel_visibility()
@@ -3772,11 +3781,13 @@ class Viewer(object):
             child.destroy()
         del self.legend_labels[:]
         del self.legend_cells[:]
+        del self.legend_items[:]
         self.legend_rows = None
         if not self.legend_entries:
             return
-        for entry in self.legend_entries:
-            swatch = Gtk.Image.new_from_pixbuf(self.legend_swatch(entry))
+        for index, entry in enumerate(self.legend_entries):
+            pixbuf = self.legend_swatch(entry)
+            swatch = Gtk.Image.new_from_pixbuf(pixbuf)
             swatch.set_halign(Gtk.Align.START)
             swatch.set_valign(Gtk.Align.CENTER)
             label = Gtk.Label()
@@ -3789,9 +3800,103 @@ class Viewer(object):
             label.set_has_tooltip(True)
             label.connect("query-tooltip", self.on_legend_label_tooltip)
             self.legend_labels.append((label, entry["label"]))
-            self.legend_cells.append((swatch, label))
+            # Each cell sits in an input-only box: while the legend lists
+            # the layers (legend_lists_layers), a click on an entry shows
+            # or hides its layer.
+            boxes = []
+            for widget in (swatch, label):
+                box = Gtk.EventBox()
+                box.set_visible_window(False)  # the frame backdrop shows
+                box.add(widget)
+                box.connect("button-press-event",
+                            self.on_legend_entry_press, index)
+                box.connect("enter-notify-event",
+                            self.on_legend_entry_enter, index)
+                boxes.append(box)
+            self.legend_cells.append(tuple(boxes))
+            self.legend_items.append((swatch, label, pixbuf, entry))
         self.layout_text_legend(len(self.legend_cells))
         self.legend_grid.show_all()
+        self.sync_legend_layers()
+        self.apply_layer_panel_visibility()
+
+    def legend_lists_layers(self):
+        """While comparing layers, a text legend stands in for the layer
+        panel's list: entry i is layer i + 1 (the first = the base), a
+        click shows/hides that layer and a hidden one's entry dims.  An
+        image legend (shown in place of the entries) has no entries to
+        click, so the panel stays."""
+        return self.layer_mode and bool(self.legend_items) \
+            and self.legend_pixbuf is None
+
+    def layer_panel_shown(self):
+        return self.layer_mode and self.layer_panel_visible \
+            and not self.legend_lists_layers()
+
+    def sync_legend_layers(self):
+        """Mirror layer visibility in the legend entries (dimmed = off);
+        entries past the last layer, or with no layers, read as usual."""
+        listing = self.legend_lists_layers()
+        for index, (swatch, label, pixbuf, entry) in \
+                enumerate(self.legend_items):
+            layer = self.layers[index] \
+                if listing and index < len(self.layers) else None
+            dim = layer is not None and not layer["visible"]
+            if getattr(swatch, "legend_dim", False) != dim:
+                swatch.legend_dim = dim
+                swatch.set_from_pixbuf(self.faded_pixbuf(pixbuf)
+                                       if dim else pixbuf)
+            label.set_markup(
+                '<span foreground="%s" size="small">%s</span>'
+                % ("#8c8c8c" if dim else "#f0f0f0",
+                   GLib.markup_escape_text(entry["label"])))
+            tip = None
+            if layer is not None:
+                tip = "layer %d: %s\nclick: show / hide%s" % (
+                    index + 1, os.path.basename(layer["path"]),
+                    "  (key %d)" % (index + 1) if index < 9 else "")
+            for box in self.legend_cells[index]:
+                if box.get_tooltip_text() != tip:
+                    box.set_tooltip_text(tip)
+
+    @staticmethod
+    def faded_pixbuf(pixbuf, alpha=90):
+        """pixbuf at a fraction of its opacity (a hidden layer's swatch);
+        composite() onto a clear buffer keeps the colors, scales alpha."""
+        faded = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8,
+                                     pixbuf.get_width(),
+                                     pixbuf.get_height())
+        faded.fill(0x00000000)
+        pixbuf.composite(faded, 0, 0, pixbuf.get_width(),
+                         pixbuf.get_height(), 0, 0, 1, 1,
+                         GdkPixbuf.InterpType.NEAREST, alpha)
+        return faded
+
+    def legend_entry_layer(self, index):
+        """The layer index a legend entry stands for, else None."""
+        if self.legend_lists_layers() and index < len(self.layers):
+            return index
+        return None
+
+    def on_legend_entry_press(self, widget, event, index):
+        if event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS:
+            return False
+        layer = self.legend_entry_layer(index)
+        if layer is None:
+            return False
+        self.toggle_layer(layer)
+        return True
+
+    def on_legend_entry_enter(self, widget, event, index):
+        # a hand over the entries that act as layer switches
+        win = event.window
+        cursor = None
+        if self.legend_entry_layer(index) is not None:
+            display = win.get_display()
+            cursor = Gdk.Cursor.new_from_name(display, "pointer") \
+                or Gdk.Cursor.new_for_display(display, Gdk.CursorType.HAND2)
+        win.set_cursor(cursor)
+        return False
 
     def layout_text_legend(self, rows):
         """Lay the swatch/label rows out top to bottom, then left to
@@ -7492,8 +7597,7 @@ class Viewer(object):
                  lambda: self.help_visible, image),
                 ("A_ll Overlays", "Tab",
                  lambda: self.draw_visible or self.help_visible
-                 or self.meta_visible
-                 or (self.layer_mode and self.layer_panel_visible), image),
+                 or self.meta_visible or self.layer_panel_shown(), image),
                 ("_Highlight Shapes", "h",
                  lambda: self.anno_highlight, image),
                 None,
@@ -7513,9 +7617,8 @@ class Viewer(object):
             )),
             ("_Layers", (
                 ("_Add Layers...", "<Control>l", None, stackable),
-                ("Layer _Panel", "l",
-                 lambda: self.layer_mode and self.layer_panel_visible,
-                 layered),
+                ("Layer _Panel", "l", self.layer_panel_shown,
+                 lambda: layered() and not self.legend_lists_layers()),
                 None,
                 ("Select _Upper Layer", "bracketright", None, layered),
                 ("Select _Lower Layer", "bracketleft", None, layered),
@@ -8300,8 +8403,7 @@ class Viewer(object):
                 self.update_hint_overlay()
         elif key == "Tab":  # every overlay: drawings, info and the toast
             visible = self.draw_visible or self.help_visible \
-                or self.meta_visible \
-                or (self.layer_mode and self.layer_panel_visible)
+                or self.meta_visible or self.layer_panel_shown()
             if visible:  # hide them all, remembering which were up
                 self.overlays_hidden = (self.draw_visible, self.meta_visible,
                                         self.help_visible,
@@ -8312,7 +8414,8 @@ class Viewer(object):
                 state = self.overlays_hidden
                 self.overlays_hidden = None
                 if state is None or not (any(state[:3]) or (
-                        self.layer_mode and state[3])):
+                        self.layer_mode and state[3]
+                        and not self.legend_lists_layers())):
                     state = (True, True, True, True)
             self.draw_visible, self.meta_visible, self.help_visible = \
                 state[:3]
