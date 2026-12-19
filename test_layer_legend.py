@@ -1,0 +1,121 @@
+"""Headless checks for the floe2 legend switches. Run with python3 -m unittest."""
+
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import flateyes as fe
+
+
+class LayerLegendTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.manifest = self.folder / "layers.json"
+        self.lines = ["box #ff0000 solid A", "box #00ff00 solid B",
+                      "box #0000ff solid C"]
+        self.press = SimpleNamespace(button=1, type=1)
+        gdk = SimpleNamespace(EventType=SimpleNamespace(BUTTON_PRESS=1))
+        glib = SimpleNamespace(markup_escape_text=str)
+        gtk = patch.multiple(fe, Gdk=gdk, GLib=glib)
+        gtk.start()
+        self.addCleanup(gtk.stop)
+
+    def export(self, order=(2, 1, 0)):
+        # PNGs stack A, B, C from the bottom. The sidecar lists C first.
+        planes = [{"file": name, "legend_index": row, "legend": self.lines[row]}
+                  for name, row in zip(("C.png", "B.png", "A.png"), order)]
+        doc = {"format": "floe2-layer-pngs-1", "order": "top-first",
+               "layers": planes}
+        self.manifest.write_text(json.dumps(doc))
+        return doc
+
+    def compare(self):
+        # Keep the actual attachment, removal, click and legend sync paths.
+        view = object.__new__(fe.Viewer)
+        view.stack_mode = view.layer_mode = False
+        view.path = str(self.folder / "A.png")
+        view.pixbuf = Mock()
+        view.levels = [{"pixbuf": view.pixbuf}]
+        view.legend_pixbuf = None
+        view.legend_entries, error = fe.parse_legend_text("\n".join(self.lines),
+                                                          "test legend")
+        self.assertIsNone(error)
+        view.legend_items = [(SimpleNamespace(set_from_pixbuf=Mock()), Mock(),
+                              Mock(), entry) for entry in view.legend_entries]
+        view.legend_cells = [(Mock(), Mock()) for _ in self.lines]
+        view.layer_rows = []
+        view.layer_frame = Mock()
+        view.build_layer_panel = view.sync_legend_layers
+        view.faded_pixbuf = view.fit_layer_panel = Mock()
+        view.show_toast = view.update_mode_toast = Mock()
+        view.refresh_layers = view.compose_view = Mock()
+        view.attach_layers([({"path": str(self.folder / name)}, Mock())
+                            for name in ("B.png", "C.png")])
+        return view
+
+    def test_overlay_and_deck_title_switch_the_top_plane(self):
+        for labels in (("50/0", "10/0", "20/0"),
+                       ("PRINT 1/0", "base.oas 1/1", "cover.oas 1/2"),
+                       ("10/0", "10/0", "20/0")):
+            with self.subTest(labels=labels):
+                self.lines = ["box #ff0000 solid " + label for label in labels]
+                self.export((0, 2, 1))
+                view = self.compare()
+                self.assertFalse(view.layer_panel_shown())
+                for row, index in enumerate((2, 0, 1)):
+                    self.assertTrue(view.on_legend_entry_press(None, self.press, row))
+                    self.assertEqual([i for i, layer in enumerate(view.layers)
+                                      if not layer["visible"]], [index])
+                    self.assertTrue(view.legend_items[row][0].legend_dim)
+                    view.toggle_layer(index)
+                    self.assertFalse(view.legend_items[row][0].legend_dim)
+
+    def test_remove_middle_then_add_it_back_on_top(self):
+        self.export()
+        view = self.compare()
+        view.layer_active = 1
+        view.remove_layer()
+        self.assertFalse(view.on_legend_entry_press(None, self.press, 1))
+        self.assertTrue(view.on_legend_entry_press(None, self.press, 2))
+        self.assertFalse(view.layers[1]["visible"])
+        for cell in view.legend_cells[2]:
+            cell.set_tooltip_text.assert_called_with(
+                "layer 2: C.png\nclick: show / hide  (key 2)")
+        view.attach_layers([({"path": str(self.folder / "B.png")}, Mock())])
+        self.assertEqual([view.legend_entry_layer(i) for i in range(3)], [0, 2, 1])
+
+    def test_unlinked_and_ambiguous_comparisons_use_panel(self):
+        self.assertTrue(self.compare().layer_panel_shown())
+        self.export()
+        view = self.compare()
+        for path in (self.folder / "C.png", self.folder / "other" / "C.png"):
+            view.attach_layers([({"path": str(path)}, Mock())])
+            self.assertTrue(view.layer_panel_shown())
+            self.assertFalse(view.on_legend_entry_press(None, self.press, 2))
+            view.remove_layer()
+            self.assertFalse(view.layer_panel_shown())
+
+    def test_invalid_or_stale_manifest_never_binds_by_position(self):
+        for change in ({"legend_index": None}, {"legend_index": True},
+                       {"legend_index": -1}, {"legend_index": 3},
+                       {"legend_index": 0}, {"file": "A.png"},
+                       {"legend": "box #0000ff solid different"}):
+            with self.subTest(change=change):
+                doc = self.export()
+                doc["layers"][0].update(change)
+                self.manifest.write_text(json.dumps(doc))
+                view = self.compare()
+                self.assertTrue(view.layer_panel_shown())
+                self.assertFalse(view.on_legend_entry_press(None, self.press, 0))
+        doc = self.export()
+        for plane in doc["layers"]:
+            del plane["legend_index"]
+        self.manifest.write_text(json.dumps(doc))
+        self.assertTrue(self.compare().layer_panel_shown())
+        self.manifest.write_text("{")
+        self.assertTrue(self.compare().layer_panel_shown())

@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.30.0"
+VERSION = "1.31.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -377,6 +377,53 @@ def parse_legend_file(path):
             return parse_legend_text(handle.read(), path)
     except (OSError, UnicodeDecodeError) as exc:
         return None, "ERR %s: %s" % (path, exc)
+
+
+def layer_legend_rows(base_path, entries):
+    """Map absolute PNG paths to zero-based rows in a floe2 text legend.
+    The manifest lists planes top first, the viewer stacks bottom first,
+    and the legend has its own order. Only trust a complete match with
+    the displayed legend, which the user may have replaced with -l."""
+    if not entries:
+        return {}
+    folder = os.path.dirname(os.path.abspath(base_path))
+    path = os.path.join(folder, "layers.json")
+    try:
+        # Same manifest size limit as floe2 when replacing an export.
+        if not os.path.isfile(path) or os.path.getsize(path) > (128 << 20):
+            return {}
+        with open(path, "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(manifest, dict) \
+            or manifest.get("format") != "floe2-layer-pngs-1" \
+            or manifest.get("order") != "top-first":
+        return {}
+    planes = manifest.get("layers")
+    if not isinstance(planes, list) or len(planes) != len(entries):
+        return {}
+    rows = {}
+    seen = set()
+    for plane in planes:
+        if not isinstance(plane, dict):
+            return {}
+        name = plane.get("file")
+        row = plane.get("legend_index")
+        line = plane.get("legend")
+        if not isinstance(name, str) or os.path.basename(name) != name \
+                or not name.endswith(".png"):
+            return {}
+        filename = os.path.join(folder, name)
+        if type(row) is not int or not 0 <= row < len(entries) \
+                or row in seen or filename in rows:
+            return {}
+        if not isinstance(line, str) \
+                or parse_legend_entry(line)[0] != entries[row]:
+            return {}
+        rows[filename] = row
+        seen.add(row)
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -1217,6 +1264,8 @@ class Viewer(object):
         self.layer_pending = None   # idle source of a coalesced rebuild
         self.layer_syncing = False  # panel widgets being set from the state
         self.layer_rows = []        # per layer: (check, name, scale, percent)
+        self.legend_row_by_path = {}  # fixed for the comparison
+        self.layer_by_legend_row = {}  # current indices after adds/removals
         # Diff ("x"): the base and the selected layer compared pixel by
         # pixel where they sit (diff_layers); the marks are an overlay.
         self.diff_mode = False
@@ -2963,6 +3012,9 @@ class Viewer(object):
         if not self.layer_mode:
             base = self.levels[0]["pixbuf"]
             self.layers = [self.new_layer(self.path, base, 0, base_spec)]
+            if self.legend_pixbuf is None:
+                self.legend_row_by_path = layer_legend_rows(
+                    self.path, self.legend_entries)
             self.layer_mode = True
             self.layer_panel_visible = True
             # the single image's own frame, so the view holds still
@@ -2973,8 +3025,7 @@ class Viewer(object):
             self.layers.append(self.new_layer(spec["path"], pixbuf,
                                               len(self.layers), spec))
         self.layer_active = len(self.layers) - 1
-        self.build_layer_panel()
-        self.apply_layer_panel_visibility()
+        self.rebuild_layer_controls()
         self.compose_view()
         return "OK"
 
@@ -2988,6 +3039,8 @@ class Viewer(object):
             self.diff_pending = None
         self.layer_mode = False
         self.layers = []
+        self.legend_row_by_path = {}
+        self.layer_by_legend_row = {}
         self.layer_active = 0
         self.layer_align = False
         self.layer_drag = None
@@ -3105,6 +3158,19 @@ class Viewer(object):
     def on_panel_button(self, button, action):
         if not self.layer_syncing:  # set_active() in a sync toggles too
             action()
+
+    def rebuild_layer_controls(self):
+        """Resolve stable file bindings to current layer numbers. A missing
+        or repeated file needs the panel so every layer has its own switch."""
+        self.layer_by_legend_row = {}
+        for index, layer in enumerate(self.layers):
+            row = self.legend_row_by_path.get(layer["path"])
+            if row is None or row in self.layer_by_legend_row:
+                self.layer_by_legend_row.clear()
+                break
+            self.layer_by_legend_row[row] = index
+        self.build_layer_panel()
+        self.apply_layer_panel_visibility()
 
     def build_layer_panel(self):
         """One panel row per layer, the top one first (as they stack)."""
@@ -3361,7 +3427,7 @@ class Viewer(object):
             self.leave_layer_mode()
         else:
             self.layer_active = min(index, len(self.layers) - 1)
-            self.build_layer_panel()
+            self.rebuild_layer_controls()
             self.compose_view()
             self.update_mode_toast()
         self.show_toast("layer %d removed: %s"
@@ -3821,27 +3887,23 @@ class Viewer(object):
         self.apply_layer_panel_visibility()
 
     def legend_lists_layers(self):
-        """While comparing layers, a text legend stands in for the layer
-        panel's list: entry i is layer i + 1 (the first = the base), a
-        click shows/hides that layer and a hidden one's entry dims.  An
-        image legend (shown in place of the entries) has no entries to
-        click, so the panel stays."""
-        return self.layer_mode and bool(self.legend_items) \
-            and self.legend_pixbuf is None
+        """Only a legend explicitly linked to all open layers replaces
+        the panel. Ordinary text and image legends are display-only."""
+        return self.layer_mode and bool(self.layer_by_legend_row)
 
     def layer_panel_shown(self):
         return self.layer_mode and self.layer_panel_visible \
             and not self.legend_lists_layers()
 
     def sync_legend_layers(self):
-        """Mirror layer visibility in the legend entries (dimmed = off);
-        entries past the last layer, or with no layers, read as usual."""
+        """Dim hidden and removed layers. Only live rows have a tooltip
+        with the current layer number and shortcut."""
         listing = self.legend_lists_layers()
-        for index, (swatch, label, pixbuf, entry) in \
+        for row, (swatch, label, pixbuf, entry) in \
                 enumerate(self.legend_items):
-            layer = self.layers[index] \
-                if listing and index < len(self.layers) else None
-            dim = layer is not None and not layer["visible"]
+            index = self.legend_entry_layer(row)
+            layer = self.layers[index] if index is not None else None
+            dim = listing and (layer is None or not layer["visible"])
             if getattr(swatch, "legend_dim", False) != dim:
                 swatch.legend_dim = dim
                 swatch.set_from_pixbuf(self.faded_pixbuf(pixbuf)
@@ -3855,7 +3917,7 @@ class Viewer(object):
                 tip = "layer %d: %s\nclick: show / hide%s" % (
                     index + 1, os.path.basename(layer["path"]),
                     "  (key %d)" % (index + 1) if index < 9 else "")
-            for box in self.legend_cells[index]:
+            for box in self.legend_cells[row]:
                 if box.get_tooltip_text() != tip:
                     box.set_tooltip_text(tip)
 
@@ -3874,9 +3936,7 @@ class Viewer(object):
 
     def legend_entry_layer(self, index):
         """The layer index a legend entry stands for, else None."""
-        if self.legend_lists_layers() and index < len(self.layers):
-            return index
-        return None
+        return self.layer_by_legend_row.get(index)
 
     def on_legend_entry_press(self, widget, event, index):
         if event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS:
@@ -7798,7 +7858,8 @@ class Viewer(object):
         ("Layers (comparing images)", (
             ("Ctrl+L", "stack images over the one on screen  (browser:"
                        " Ctrl+click several, then c)"),
-            ("l", "layer panel on / off"),
+            ("l", "layer panel on / off  (a linked floe2 legend replaces it)"),
+            ("click legend", "show / hide the linked floe2 layer"),
             ("1 - 9", "layer on / off  (1 = the base at the bottom)"),
             ("[ / ]", "select the layer below / above"),
             ("{ / }", "opacity of the selected layer -/+ 10%"),
@@ -9072,6 +9133,8 @@ def usage(stream):
         "          box, name to select it, opacity slider - and buttons\n"
         "          to move, center or remove the selected layer, add\n"
         "          more, copy or save the view and save the composite),\n"
+        "          with a linked floe2 legend (layers.json), click a\n"
+        "          swatch or label in place of the panel to toggle a layer,\n"
         "          1-9 layer on/off, [/] select the layer below/above,\n"
         "          {/} its opacity -/+10%%, arrows move it by 1 px\n"
         "          (Shift: 10 px), a move mode: drag it with the\n"
