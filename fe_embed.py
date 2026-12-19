@@ -1863,13 +1863,16 @@ def _um_decimals(ppu):
     return 2
 
 
-def format_distance(dist, ppu=None, unit="um"):
-    """A ruler readout exactly as flateyes words it."""
-    if ppu:
-        return "%s %s  (%d px)" % (_trim_decimal(dist / ppu,
-                                                 _um_decimals(ppu)),
-                                   unit, round(dist))
-    return "%d px" % round(dist)
+def format_distance(dist, ppu=None, unit="um", pixels=False):
+    """A ruler readout exactly as flateyes words it: with a ppu, units
+    alone for a committed ruler (what the export draws); `pixels` appends
+    the pixel count like the viewer's live preview while measuring."""
+    if not ppu:
+        return "%d px" % round(dist)
+    text = "%s %s" % (_trim_decimal(dist / ppu, _um_decimals(ppu)), unit)
+    if pixels:
+        text += "  (%d px)" % round(dist)
+    return text
 
 
 def _rects_overlap(p, q):
@@ -4596,8 +4599,10 @@ def selftest():
             for ppu_, dist in ((None, 299.6), (8.5, 300.0), (48000, 3.0),
                                (0.8, 12345.0)):
                 stub.ppu, stub.unit = ppu_, "um"
-                readouts.append(stub.format_distance(dist)
-                                == format_distance(dist, ppu_, "um"))
+                for pixels in (False, True):
+                    readouts.append(
+                        stub.format_distance(dist, pixels)
+                        == format_distance(dist, ppu_, "um", pixels))
             check("ruler readout worded like flateyes", all(readouts))
             view = type("View", (), {"width": 640, "height": 480})()
             rulers = [((100.0, 120.0), (420.0, 120.0)),

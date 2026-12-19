@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.28.1"
+VERSION = "1.28.2"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -4474,20 +4474,27 @@ class Viewer(object):
             return min(6, max(2, int(math.ceil(math.log10(ppu)))))
         return 2
 
-    def format_distance(self, dist_world):
+    def format_distance(self, dist_world, pixels=False):
+        """Ruler readout.  With a ppu the length reads in units; the pixel
+        count is appended only when `pixels` asks for it (the live
+        preview while measuring), so committed rulers stay short."""
         if self.stack_mode:
             # world units come straight from the manifest ppu values
             ppu = self.active_level()["ppu"]
+            text = "%s %s" % (self.trim_decimal(dist_world,
+                                                self.um_decimals(ppu)),
+                              self.unit)
             px = dist_world * ppu
-            return "%s %s  (%d px)" % (
-                self.trim_decimal(dist_world, self.um_decimals(ppu)),
-                self.unit, round(px))
-        if self.ppu:
-            return "%s %s  (%d px)" % (
-                self.trim_decimal(dist_world / self.ppu,
-                                  self.um_decimals(self.ppu)),
-                self.unit, round(dist_world))
-        return "%d px" % round(dist_world)
+        elif self.ppu:
+            text = "%s %s" % (self.trim_decimal(dist_world / self.ppu,
+                                                self.um_decimals(self.ppu)),
+                              self.unit)
+            px = dist_world
+        else:
+            return "%d px" % round(dist_world)
+        if pixels:
+            text += "  (%d px)" % round(px)
+        return text
 
     def snap_point(self, point, state):
         """Constrain to the dominant axis unless Shift asks for free angle.
@@ -4757,7 +4764,8 @@ class Viewer(object):
             return
         dist = math.hypot(end[0] - self.ruler_start[0],
                           end[1] - self.ruler_start[1])
-        self.ruler_label.set_text(self.format_distance(dist))
+        # measuring: the pixel count rides along until the click commits
+        self.ruler_label.set_text(self.format_distance(dist, pixels=True))
         # Show before measuring: hidden widgets report a zero preferred
         # size, which would wreck the position after a Tab off/on cycle.
         self.ruler_label.show()
