@@ -2,12 +2,14 @@
 
 import json
 from pathlib import Path
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import flateyes as fe
+import fe_embed
 
 
 class LayerLegendTest(unittest.TestCase):
@@ -119,3 +121,74 @@ class LayerLegendTest(unittest.TestCase):
         self.assertTrue(self.compare().layer_panel_shown())
         self.manifest.write_text("{")
         self.assertTrue(self.compare().layer_panel_shown())
+
+    def make_capture(self):
+        main = self.folder / "two layers.png"
+        folder = self.folder / (main.name + ".layers")
+        folder.mkdir()
+        doc = {"format": "floe2-layer-pngs-1", "order": "top-first", "layers": []}
+        for rank, (layer, row) in enumerate(((3, 0), (1, 1)), 1):
+            name = "%06d-s0-%d_0.png" % (rank, layer)
+            blob = fe_embed._png_encode(2, 2, bytes([layer, 0, 0, 255] * 4), True)
+            (folder / name).write_bytes(blob)
+            crc, = struct.unpack(">I", blob[-16:-12])
+            doc["layers"].append(dict(file=name, layer=layer, datatype=0,
+                                      source=0, idat_crc32=crc,
+                                      legend=self.lines[row], legend_index=row))
+        self.write_main(main, doc)
+        return main, folder, doc
+
+    def write_main(self, main, doc):
+        png = fe_embed._sample_png(2, 2)
+        chunk = fe_embed._png_chunk(b"iTXt", b"floe2.layers\0\0\0\0\0"
+                                    + json.dumps(doc).encode("utf-8"))
+        main.write_bytes(png[:-12] + chunk + png[-12:])
+
+    def test_open_main_without_script_or_sidecar_and_save(self):
+        main, folder, doc = self.make_capture()
+        fe.write_png_metadata(main, "note=changed\n")
+        self.assertEqual(fe.read_png_metadata(main), "note=changed\n")
+        self.assertEqual(json.loads(fe.read_png_metadata(main, layers=True)), doc)
+        view = self.compare()
+        view.layer_mode = False
+        view.path = str(main)
+        view.pixbuf.get_width.return_value = view.pixbuf.get_height.return_value = 2
+        view.legend_entries = view.legend_entries[:2]
+        view.legend_cells = view.legend_cells[:2]
+        view.legend_items = view.legend_items[:2]
+        view.decode_layers = lambda specs: ([(spec, Mock()) for spec in specs], None)
+        view.open_capture_layers()
+        self.assertEqual(view.path, str(main))
+        self.assertTrue(view.browsable_capture())
+        self.assertEqual([layer["path"] for layer in view.layers],
+                         [str(folder / p["file"]) for p in reversed(doc["layers"])])
+        self.assertEqual([layer["opacity"] for layer in view.layers], [100, 100])
+        self.assertEqual(view.legend_entry_layer(0), 1)
+        self.assertTrue(view.on_legend_entry_press(None, self.press, 0))
+        self.assertEqual([layer["visible"] for layer in view.layers], [True, False])
+        view.diff_mode = True
+        view.set_diff_mode = Mock(side_effect=lambda active: view.sync_legend_layers())
+        view.remove_layer()
+        view.set_diff_mode.assert_called_once_with(False)
+        self.assertTrue(view.layer_mode)
+        self.assertIsNone(view.legend_entry_layer(0))
+        view.attach_layers([({"path": str(main)}, Mock())])
+        self.assertFalse(view.browsable_capture())
+
+    def test_missing_changed_or_invalid_plane_never_opens_a_partial_stack(self):
+        main, folder, doc = self.make_capture()
+        top, base = [folder / p["file"] for p in doc["layers"]]
+        with self.assertRaises(ValueError):
+            fe.capture_planes(str(main), 4, 2)
+        top.write_bytes(base.read_bytes())
+        with self.assertRaises(ValueError):
+            fe.capture_planes(str(main), 2, 2)
+        top.unlink()
+        with self.assertRaises(ValueError):
+            fe.capture_planes(str(main), 2, 2)
+        doc["layers"][0]["file"] = "../two layers.png"
+        self.write_main(main, doc)
+        with self.assertRaisesRegex(ValueError, "filename"):
+            fe.capture_planes(str(main), 2, 2)
+        folder.rename(self.folder / "elsewhere")
+        self.assertEqual(fe.capture_planes(str(main), 2, 2), (None, None))

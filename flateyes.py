@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.31.0"
+VERSION = "1.32.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -379,7 +379,7 @@ def parse_legend_file(path):
         return None, "ERR %s: %s" % (path, exc)
 
 
-def layer_legend_rows(base_path, entries):
+def layer_legend_rows(base_path, entries, manifest=None):
     """Map absolute PNG paths to zero-based rows in a floe2 text legend.
     The manifest lists planes top first, the viewer stacks bottom first,
     and the legend has its own order. Only trust a complete match with
@@ -387,15 +387,15 @@ def layer_legend_rows(base_path, entries):
     if not entries:
         return {}
     folder = os.path.dirname(os.path.abspath(base_path))
-    path = os.path.join(folder, "layers.json")
-    try:
-        # Same manifest size limit as floe2 when replacing an export.
-        if not os.path.isfile(path) or os.path.getsize(path) > (128 << 20):
+    if manifest is None:  # explicit comparison, including legacy view.sh
+        path = os.path.join(folder, "layers.json")
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > (128 << 20):
+                return {}
+            with open(path, "r", encoding="utf-8") as handle:
+                manifest = json.load(handle)
+        except (OSError, ValueError, RecursionError):
             return {}
-        with open(path, "r", encoding="utf-8") as handle:
-            manifest = json.load(handle)
-    except (OSError, ValueError, RecursionError):
-        return {}
     if not isinstance(manifest, dict) \
             or manifest.get("format") != "floe2-layer-pngs-1" \
             or manifest.get("order") != "top-first":
@@ -660,6 +660,7 @@ def natural_key(name):
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_META_KEYWORD = b"flateyes"
+LAYER_HEADER = b"floe2.layers\0\0\0\0\0"
 
 
 def is_png_file(path):
@@ -690,9 +691,10 @@ def parse_itxt(body):
         return None
 
 
-def read_png_metadata(path):
-    """Embedded flateyes metadata text from a PNG, or None.  Walks chunk
-    headers with seeks, so large images only cost a few reads."""
+def read_png_metadata(path, layers=False):
+    """Read the annotations or the separate layer list. Seek over image
+    data and other keywords, including after Ctrl+S reorders the chunks."""
+    prefix = LAYER_HEADER if layers else PNG_META_KEYWORD + b"\0"
     try:
         with open(path, "rb") as handle:
             if handle.read(8) != PNG_SIGNATURE:
@@ -704,18 +706,81 @@ def read_png_metadata(path):
                 length, ctype = struct.unpack(">I4s", head)
                 if ctype == b"IEND":
                     return None
-                if ctype == b"iTXt":
-                    body = handle.read(length)
+                if ctype == b"iTXt" and length >= len(prefix):
+                    if handle.read(len(prefix)) != prefix:
+                        handle.seek(length - len(prefix) + 4, 1)
+                        continue
+                    if layers and length > (128 << 20) + len(prefix):
+                        return None
+                    body = prefix + handle.read(length - len(prefix))
                     if len(body) < length:
                         return None
+                    if layers:
+                        crc = zlib.crc32(body, zlib.crc32(ctype))
+                        if handle.read(4) != struct.pack(">I", crc):
+                            return None
+                        return body[len(prefix):].decode("utf-8")
                     text = parse_itxt(body)
                     if text is not None:
                         return text
                     handle.seek(4, 1)           # CRC
                 else:
                     handle.seek(length + 4, 1)  # data + CRC
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
+
+
+def capture_planes(path, width, height):
+    """An embedded floe2 manifest and bottom-first specs, or (None, None).
+    The only files a PNG can name are generated peers inside PATH.layers.
+    Validate the whole set before changing modes. A mismatched export
+    must never replace a good composite with a partial comparison."""
+    folder = os.path.abspath(path) + ".layers"
+    if not os.path.isdir(folder) or os.path.islink(folder):
+        return None, None
+    text = read_png_metadata(path, layers=True)
+    if text is None:
+        return None, None
+    try:
+        manifest = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(manifest, dict) \
+            or manifest.get("format") != "floe2-layer-pngs-1" \
+            or manifest.get("order") != "top-first":
+        return None, None
+    planes = manifest.get("layers")
+    if not isinstance(planes, list) or not planes:
+        return None, None
+    specs = []
+    for rank, plane in enumerate(planes, 1):
+        if not isinstance(plane, dict):
+            raise ValueError("invalid layer entry")
+        fields = [plane.get(k) for k in ("source", "layer", "datatype",
+                                         "idat_crc32")]
+        if any(type(v) is not int or not 0 <= v <= 0xffffffff for v in fields):
+            raise ValueError("invalid layer entry")
+        source, layer, datatype, crc = fields
+        name = "%06d-s%d-%d_%d.png" % (rank, source, layer, datatype)
+        if plane.get("file") != name:
+            raise ValueError("invalid layer filename")
+        part = os.path.join(folder, name)
+        if not os.path.isfile(part) or os.path.islink(part):
+            raise ValueError("missing layer " + name)
+        # floe2 writes RGBA8 with one IDAT immediately after IHDR. The
+        # checksum identifies its pixels even if annotations were edited.
+        with open(part, "rb") as f:
+            header = f.read(41)
+            if len(header) != 41 or header[:16] != PNG_SIGNATURE + b"\0\0\0\rIHDR" \
+                    or header[16:29] != struct.pack(">II5B", width, height, 8, 6, 0, 0, 0) \
+                    or header[37:41] != b"IDAT":
+                raise ValueError("wrong layer size or format " + name)
+            f.seek(struct.unpack(">I", header[33:37])[0], 1)
+            if f.read(4) != struct.pack(">I", crc):
+                raise ValueError("layer changed " + name)
+        specs.append({"path": part, "opacity": 100})
+    specs.reverse()
+    return manifest, specs
 
 
 def write_png_metadata(path, text):
@@ -1245,13 +1310,14 @@ class Viewer(object):
         self.level_index = 0
         self.view_scale = 1.0
         self.pending_center = None  # world point to re-center on after render
-        # Layer comparison (Ctrl+L, -c): two or more images stacked in one
+        # Layer comparison (Ctrl+L, -c, floe2 PNG): images stacked in one
         # view, each with its own visibility, opacity and position.  The
         # bottom one (layer 1) is the base: the coordinates, annotations
         # and saved metadata on screen are its own.  self.pixbuf becomes
         # the composite of the visible layers, rebuilt on every change,
         # so zooming, tiles, edge snap and captures work on what is shown.
         self.layer_mode = False
+        self.capture_layers = False  # opened via a composite PNG
         self.layers = []            # [{path, pixbuf, visible, opacity,
                                     # offset}] bottom first; opacity 0-100,
                                     # offset px off the centered spot
@@ -1869,13 +1935,13 @@ class Viewer(object):
             if error:
                 return error
         result = self.load(path, legend_path, ppu, unit, stack, levels,
-                           legend_entries)
+                           legend_entries, auto_layers=not layers)
         if result == "OK" and decoded is not None:
             result = self.attach_layers(decoded, layers[0])
         return result
 
     def load(self, path, legend_path=None, ppu=None, unit=None, stack=False,
-             levels=None, legend_entries=None):
+             levels=None, legend_entries=None, auto_layers=True):
         stack = stack or levels is not None
         if not stack and os.path.isdir(path):
             # folders open in the thumbnail browser, never here
@@ -1984,8 +2050,11 @@ class Viewer(object):
         legend_before = self.legend_width
         self.apply_legend_visibility()
         self.keep_view_width(legend_before)
+        if auto_layers and not stack and self.is_png:
+            self.open_capture_layers()
         if self.pixbuf is not None:
-            self.rescale()
+            if not self.capture_layers:  # compose_view already scaled it
+                self.rescale()
         else:
             self.canvas.set_size_request(-1, -1)  # sized by the animation
             self.canvas.move(self.image, 0, 0)
@@ -1994,6 +2063,22 @@ class Viewer(object):
             self.update_title()
         self.start_thumb_warm()   # pre-cache this folder for a later "b"
         return "OK"
+
+    def open_capture_layers(self):
+        """Keep the main PNG as the document for titles, browsing and
+        Ctrl+S. Only the transparent planes participate in the blend."""
+        try:
+            manifest, specs = capture_planes(
+                self.path, self.pixbuf.get_width(), self.pixbuf.get_height())
+            if specs is None:
+                return
+            planes, error = self.decode_layers(specs)
+            if error:
+                raise ValueError(error)
+        except (OSError, ValueError, MemoryError) as exc:
+            self.show_toast("showing composite only: %s" % exc)
+            return
+        self.attach_layers(planes, capture=manifest)
 
     # -- folder browsing ----------------------------------------------------
 
@@ -2016,7 +2101,7 @@ class Viewer(object):
         if self.stack_mode:  # the folder holds the stack's own level images
             self.show_toast("folder browsing is off in stack mode")
             return
-        if self.layer_mode:  # a stray , or . must not end the comparison
+        if self.layer_mode and not self.browsable_capture():
             self.show_toast("folder browsing is off while comparing layers")
             return
         files = self.folder_images()
@@ -2912,7 +2997,10 @@ class Viewer(object):
 
     def update_title(self):
         name = os.path.basename(self.path or "")
-        if self.layer_mode:  # the base's name: its annotations are shown
+        if self.capture_layers:
+            count = len(self.layers)
+            name += " (1 layer)" if count == 1 else " (%d layers)" % count
+        elif self.layer_mode:  # the base's name: its annotations are shown
             if len(self.layers) == 2:
                 name += " + " + os.path.basename(self.layers[1]["path"])
             else:
@@ -2995,7 +3083,12 @@ class Viewer(object):
                 "visible": True, "opacity": opacity,
                 "offset": tuple(spec.get("offset") or (0, 0))}
 
-    def attach_layers(self, decoded, base_spec=None):
+    def browsable_capture(self):
+        """Keep ,/. for DRC sequences until Ctrl+L adds a comparison."""
+        return self.capture_layers and not any(
+            layer.get("added") for layer in self.layers)
+
+    def attach_layers(self, decoded, base_spec=None, capture=None):
         """Stack decoded images [(spec, pixbuf)] over the view, the last
         one on top; the first time, the image on screen becomes layer 1,
         the base.  The newest layer ends up selected."""
@@ -3010,11 +3103,16 @@ class Viewer(object):
             self.levels[0]["pixbuf"] = self.pixbuf = still
             self.rendered_size = None
         if not self.layer_mode:
-            base = self.levels[0]["pixbuf"]
-            self.layers = [self.new_layer(self.path, base, 0, base_spec)]
+            self.capture_layers = capture is not None
+            if self.capture_layers:
+                (base_spec, base), decoded = decoded[0], decoded[1:]
+                base_path = base_spec["path"]
+            else:
+                base, base_path = self.levels[0]["pixbuf"], self.path
+            self.layers = [self.new_layer(base_path, base, 0, base_spec)]
             if self.legend_pixbuf is None:
                 self.legend_row_by_path = layer_legend_rows(
-                    self.path, self.legend_entries)
+                    base_path, self.legend_entries, capture)
             self.layer_mode = True
             self.layer_panel_visible = True
             # the single image's own frame, so the view holds still
@@ -3022,8 +3120,10 @@ class Viewer(object):
             self.layer_geom = ((0, 0, base.get_width(), base.get_height()),
                                (0, 0))
         for spec, pixbuf in decoded:
-            self.layers.append(self.new_layer(spec["path"], pixbuf,
-                                              len(self.layers), spec))
+            layer = self.new_layer(spec["path"], pixbuf, len(self.layers), spec)
+            if self.capture_layers and capture is None:
+                layer["added"] = True
+            self.layers.append(layer)
         self.layer_active = len(self.layers) - 1
         self.rebuild_layer_controls()
         self.compose_view()
@@ -3038,6 +3138,7 @@ class Viewer(object):
             GLib.source_remove(self.diff_pending)
             self.diff_pending = None
         self.layer_mode = False
+        self.capture_layers = False
         self.layers = []
         self.legend_row_by_path = {}
         self.layer_by_legend_row = {}
@@ -3253,6 +3354,7 @@ class Viewer(object):
             self.layer_move_button.set_active(self.layer_align)
             self.layer_center_button.set_sensitive(layer["offset"] != (0, 0))
             self.layer_remove_button.set_sensitive(self.layer_active > 0)
+            self.layer_diff_button.set_sensitive(len(self.layers) > 1)
             self.layer_diff_button.set_active(self.diff_mode)
             self.layer_diff_info.set_visible(self.diff_mode)
             self.layer_tol_row.set_visible(self.diff_mode)
@@ -3422,8 +3524,11 @@ class Viewer(object):
             self.show_toast("layer 1 is the base: open another image to"
                             " replace it")
             return
+        if self.capture_layers and len(self.layers) == 2 and self.diff_mode:
+            # Diff updates the legend. Stop it while both bindings are live.
+            self.set_diff_mode(False)
         layer = self.layers.pop(index)
-        if len(self.layers) == 1:
+        if len(self.layers) == 1 and not self.capture_layers:
             self.leave_layer_mode()
         else:
             self.layer_active = min(index, len(self.layers) - 1)
@@ -3477,6 +3582,9 @@ class Viewer(object):
         if not self.layer_mode:
             return
         active = bool(active)
+        if active and len(self.layers) < 2:
+            self.show_toast("diff needs two layers")
+            return
         if active and not self.draw_visible:
             self.draw_visible = True    # the marks are drawings (Tab)
             self.update_view_overlays()
@@ -3582,6 +3690,8 @@ class Viewer(object):
             self.flush_diff()
         else:
             self.set_diff_mode(True)
+            if not self.diff_mode:
+                return
         res = self.diff_result
         regions = res["regions"] if res is not None else []
         if not regions:
@@ -7606,8 +7716,10 @@ class Viewer(object):
         styled = lambda: picked() \
             and self.valid_selection()["kind"] != "ruler"  # noqa: E731
         drawn = lambda: image() and bool(self.annotations)  # noqa: E731
-        single = lambda: flat() and not self.layer_mode    # noqa: E731
+        single = lambda: flat() and (  # noqa: E731
+            not self.layer_mode or self.browsable_capture())
         layered = lambda: image() and self.layer_mode      # noqa: E731
+        pair = lambda: layered() and len(self.layers) > 1  # noqa: E731
         stackable = lambda: flat() and (                    # noqa: E731
             self.pixbuf is not None or self.animation is not None)
         spec = (
@@ -7694,9 +7806,9 @@ class Viewer(object):
                  lambda: layered() and self.layer_active > 0,
                  self.remove_layer),
                 None,
-                ("_Show Differences", "x", lambda: self.diff_mode, layered),
-                ("_Next Difference", "g", None, layered),
-                ("Pre_vious Difference", "<Shift>g", None, layered),
+                ("_Show Differences", "x", lambda: self.diff_mode, pair),
+                ("_Next Difference", "g", None, pair),
+                ("Pre_vious Difference", "<Shift>g", None, pair),
                 None,
                 ("Save C_omposite...", None, None, layered,
                  self.save_composite_as),
@@ -9133,7 +9245,8 @@ def usage(stream):
         "          box, name to select it, opacity slider - and buttons\n"
         "          to move, center or remove the selected layer, add\n"
         "          more, copy or save the view and save the composite),\n"
-        "          with a linked floe2 legend (layers.json), click a\n"
+        "          open a floe2 --layer-pngs capture as OUT.png with\n"
+        "          OUT.png.layers beside it. In a linked legend, click a\n"
         "          swatch or label in place of the panel to toggle a layer,\n"
         "          1-9 layer on/off, [/] select the layer below/above,\n"
         "          {/} its opacity -/+10%%, arrows move it by 1 px\n"

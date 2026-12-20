@@ -4451,6 +4451,10 @@ def selftest():
           and legend2 == ["box #FF5040 solid rework"])
     check("strip restores original bytes",
           insert_text(stamped, None) == blob)
+    layers = _png_chunk(b"iTXt", b'floe2.layers\0\0\0\0\0{"layers":[]}')
+    capture = blob[:-12] + layers + blob[-12:]
+    check("editing annotations preserves a separate floe2 layer list",
+          insert_text(embed_bytes(capture, annos), None) == capture)
     _selftest_export(check)
 
     tried_flateyes = False
