@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.32.1"
+VERSION = "1.33.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -1617,6 +1617,7 @@ class Viewer(object):
         self.anno_fill = True                   # fill the box/ellipse
         self.anno_fill_color = self.DEFAULT_BG
         self.anno_fill_alpha = 89               # interior alpha, 89 = 0.35
+        self.anno_fill_pat = None   # polygon fill pattern, None = wash
         # Text style (text dialog), sticky but separate from the shapes.
         self.anno_text_color = self.DEFAULT_LINE
         self.anno_text_bg = True                # backdrop on/off
@@ -4550,9 +4551,15 @@ class Viewer(object):
             parts.append('<span foreground="%s">■■</span> %s outline'
                          % (self.anno_line_color, stroke))
         if self.anno_fill:
-            parts.append('<span foreground="%s">■■</span> %d%% fill'
+            pattern = ""
+            if self.anno_tool == "polygon" and self.anno_fill_pat:
+                pattern = " " + (self.anno_fill_pat
+                                 if not self.anno_fill_pat.startswith("pat:")
+                                 else "pattern")
+            parts.append('<span foreground="%s">■■</span> %d%%%s fill'
                          % (self.anno_fill_color,
-                            round(self.anno_fill_alpha * 100 / 255)))
+                            round(self.anno_fill_alpha * 100 / 255),
+                            pattern))
         if self.anno_outline and not self.anno_casing:
             parts.append("no halo")
         return "  ".join(parts)
@@ -5439,6 +5446,8 @@ class Viewer(object):
                 if self.anno_fill:
                     anno["fill"] = self.anno_fill_color
                     anno["fill_alpha"] = self.anno_fill_alpha
+                    if self.anno_fill_pat:
+                        anno["fill_pat"] = self.anno_fill_pat
                 if not self.anno_outline:
                     anno["outline"] = False
             if not self.anno_casing:
@@ -5500,6 +5509,8 @@ class Viewer(object):
                     if self.anno_fill:
                         preview["fill"] = self.anno_fill_color
                         preview["fill_alpha"] = self.anno_fill_alpha
+                        if self.anno_fill_pat:
+                            preview["fill_pat"] = self.anno_fill_pat
                     if not self.anno_outline:
                         preview["outline"] = False
                 if not self.anno_casing:
@@ -5521,6 +5532,7 @@ class Viewer(object):
         key = (self.anno_rev, self.anno_line_color, self.anno_line_width,
                self.anno_line_dash, self.anno_casing, self.anno_outline,
                self.anno_fill, self.anno_fill_color, self.anno_fill_alpha,
+               self.anno_fill_pat,
                self.anno_highlight,
                preview and (preview.get("a"), preview.get("b"),
                             tuple(preview.get("points", ()))),
@@ -6252,6 +6264,61 @@ class Viewer(object):
             return self.PALETTE[0][1]
         return combo.get_model()[it][2]
 
+    def pattern_swatch(self, token):
+        """A 48x16 sample of a polygon fill pattern: light dots on dark;
+        None (the plain wash) is a flat gray."""
+        buf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8,
+                                   48, 16)
+        if token is None:
+            buf.fill(0x7A7A7AFF)
+            return buf
+        buf.fill(0x3C3C3CFF)
+        hexs = token[4:] if token.startswith("pat:") \
+            else FILL_PATTERNS[token]
+        self._pat_strip(hexs, 0xF0F0F0FF, 48).composite(
+            buf, 0, 0, 48, 16, 0, 0, 1, 1,
+            GdkPixbuf.InterpType.NEAREST, 255)
+        return buf
+
+    def pattern_combo(self, active):
+        """Polygon fill pattern dropdown: "none (wash)" then the floe
+        FILL_PATTERNS, each with a sample.  solid (= a 100% wash) and
+        clear (no fill at all) are left out unless the shape already
+        has one, and a pat:HEX64 bitmap from metadata gets a row of its
+        own, so an edit keeps it.  Read it back with combo_pattern."""
+        store = Gtk.ListStore(GdkPixbuf.Pixbuf, str, str)
+        store.append([self.pattern_swatch(None), "none (wash)", ""])
+        tokens = [None]
+        for name in FILL_PATTERNS:
+            if name in ("solid", "clear") and name != active:
+                continue
+            store.append([self.pattern_swatch(name), name, name])
+            tokens.append(name)
+        if active and active not in tokens:
+            try:
+                store.append([self.pattern_swatch(active), "custom bitmap",
+                              active])
+                tokens.append(active)
+            except (KeyError, ValueError):
+                pass  # unreadable: shown as none, kept by nothing
+        combo = Gtk.ComboBox(model=store)
+        swatch_cell = Gtk.CellRendererPixbuf()
+        combo.pack_start(swatch_cell, False)
+        combo.add_attribute(swatch_cell, "pixbuf", 0)
+        name_cell = Gtk.CellRendererText()
+        combo.pack_start(name_cell, True)
+        combo.add_attribute(name_cell, "text", 1)
+        combo.set_active(tokens.index(active) if active in tokens else 0)
+        return combo
+
+    @staticmethod
+    def combo_pattern(combo):
+        """The fill pattern token a pattern_combo shows, None = wash."""
+        it = combo.get_active_iter()
+        if it is None:
+            return None
+        return combo.get_model()[it][2] or None
+
     # Style fields of a drawn shape as the "style" undo op records them;
     # None = absent (the default: outline on, no fill, halo on, ...).
     SHAPE_STYLE_KEYS = ("kind", "color", "outline", "fill", "fill_alpha",
@@ -6284,11 +6351,12 @@ class Viewer(object):
 
     def ask_draw_shape(self, edit=None):
         """"d": the one shape-drawing dialog — pick box/ellipse/line plus
-        the style (outline color, box/ellipse interior fill), OK starts
-        the drawing mode.  Texts pick their own colors in the "t" dialog;
-        the ruler keeps its fixed color.  With edit (a selected shape,
-        Shift+E) the same dialog restyles that shape instead: it opens
-        on the shape's own style, offers only the kinds its geometry
+        the style (outline color, box/ellipse interior fill, a polygon's
+        fill pattern), OK starts the drawing mode.  Texts pick their own
+        colors in the "t" dialog; the ruler keeps its fixed color.  With
+        edit (a selected shape, Shift+E) the same dialog restyles that
+        shape instead: it opens on the shape's own style, offers only
+        the kinds its geometry
         allows, and OK records one undoable "style" op; the drawing
         defaults stay as they are."""
         if self.pixbuf is None:
@@ -6312,6 +6380,8 @@ class Viewer(object):
                     else self.anno_fill_color,
                     "fill_alpha": edit.get("fill_alpha", 89) if filled
                     else self.anno_fill_alpha,
+                    "fill_pat": edit.get("fill_pat") if filled
+                    else None,
                     "width": edit.get("width", 1),
                     "dash": edit.get("dash", 0),
                     "casing": edit.get("casing", True)}
@@ -6324,6 +6394,7 @@ class Viewer(object):
                     "fill": self.anno_fill,
                     "fill_color": self.anno_fill_color,
                     "fill_alpha": self.anno_fill_alpha,
+                    "fill_pat": self.anno_fill_pat,
                     "width": self.anno_line_width,
                     "dash": self.anno_line_dash,
                     "casing": self.anno_casing}
@@ -6350,6 +6421,13 @@ class Viewer(object):
                             spacing=4)
         alpha_box.pack_start(alpha_spin, False, False, 0)
         alpha_box.pack_start(Gtk.Label(label="% opacity"), False, False, 0)
+        # Polygon fills only (the metadata, the drawing and fe_embed
+        # know patterns for polygons alone).
+        pattern_label = Gtk.Label(label="pattern")
+        pattern_combo = self.pattern_combo(init["fill_pat"])
+        pattern_combo.set_tooltip_text(
+            "polygons only: the fill as a floe pattern of solid dots,"
+            " the image shows between them")
         # The color row doubles up: the box/ellipse outline, or the line
         # color itself while the line shape is chosen — retitled live.
         outline_label = Gtk.Label(label="outline")
@@ -6366,6 +6444,24 @@ class Viewer(object):
         # widget readings as opened: an untouched control keeps the
         # shape's stored value (the % opacity spin rounds the alpha)
         alpha_shown = alpha_spin.get_value()
+        # A pattern's off-bits are what lets the image through, so its
+        # dots go opaque: picking one from the wash sets 100%, going
+        # back to the wash restores the opacity it had (35% if the
+        # dialog opened on a pattern).
+        pattern_was = [init["fill_pat"]]
+        wash_percent = [alpha_spin.get_value() if init["fill_pat"] is None
+                        else float(round(89 * 100 / 255))]
+
+        def on_pattern_changed(combo):
+            pattern = self.combo_pattern(combo)
+            if pattern_was[0] is None and pattern is not None:
+                wash_percent[0] = alpha_spin.get_value()
+                alpha_spin.set_value(100)
+            elif pattern_was[0] is not None and pattern is None:
+                alpha_spin.set_value(wash_percent[0])
+            pattern_was[0] = pattern
+
+        pattern_combo.connect("changed", on_pattern_changed)
 
         def sync_style_widgets(*args):
             # A line/path always draws with the line color: its fill and
@@ -6378,6 +6474,9 @@ class Viewer(object):
             line_combo.set_sensitive(stroked)
             for widget in (fill_combo, alpha_box):
                 widget.set_sensitive(not is_line and use_fill.get_active())
+            for widget in (pattern_label, pattern_combo):
+                widget.set_sensitive(radios["polygon"].get_active()
+                                     and use_fill.get_active())
             for widget in (halo_check, width_label, width_spin,
                            type_combo):
                 widget.set_sensitive(stroked)
@@ -6406,10 +6505,13 @@ class Viewer(object):
         grid.attach(halo_check, 3, 0, 1, 1)
         grid.attach(use_fill, 2, 1, 1, 1)
         grid.attach(alpha_box, 3, 1, 1, 1)
+        pattern_label.set_halign(Gtk.Align.START)
+        grid.attach(pattern_label, 0, 2, 1, 1)
+        grid.attach(pattern_combo, 1, 2, 1, 1)
         width_label.set_halign(Gtk.Align.START)
-        grid.attach(width_label, 0, 2, 1, 1)
-        grid.attach(width_spin, 1, 2, 1, 1)
-        grid.attach(type_combo, 2, 2, 2, 1)
+        grid.attach(width_label, 0, 3, 1, 1)
+        grid.attach(width_spin, 1, 3, 1, 1)
+        grid.attach(type_combo, 2, 3, 2, 1)
         box = dialog.get_content_area()
         box.set_border_width(10)
         box.set_spacing(8)
@@ -6421,6 +6523,7 @@ class Viewer(object):
                      if radio.get_active())
         line_color = self.combo_color(line_combo)
         fill_color = self.combo_color(fill_combo)
+        fill_pat = self.combo_pattern(pattern_combo)
         outline_on = use_outline.get_active()
         fill_on = use_fill.get_active()
         fill_alpha = init["fill_alpha"] \
@@ -6438,8 +6541,9 @@ class Viewer(object):
             self.restyle_shape(edit, {
                 "kind": shape, "color": line_color, "outline": outline_on,
                 "fill": fill_color if fill_on else None,
-                "fill_alpha": fill_alpha, "width": line_width,
-                "dash": line_dash, "casing": halo_on})
+                "fill_alpha": fill_alpha, "fill_pat": fill_pat,
+                "width": line_width, "dash": line_dash,
+                "casing": halo_on})
             return
         self.anno_shape = shape
         self.anno_line_color = line_color
@@ -6450,6 +6554,7 @@ class Viewer(object):
         self.anno_fill_color = fill_color
         self.anno_fill = fill_on
         self.anno_fill_alpha = fill_alpha
+        self.anno_fill_pat = fill_pat   # used by polygons only
         # set_anno_tool shows the mode+style as a persistent toast
         self.set_anno_tool(shape)
 
@@ -6457,8 +6562,7 @@ class Viewer(object):
         """Apply the Edit Shape dialog's choices to anno as one undoable
         "style" op.  Fields are stored the way a freshly drawn shape
         stores them (outline/halo only when off, fill only on a
-        box/ellipse/polygon); a fill pattern from metadata rides along
-        while the fill stays on."""
+        box/ellipse/polygon, a fill pattern only on a filled polygon)."""
         old = self.shape_style(anno)
         new = {"kind": chosen["kind"], "color": chosen["color"],
                "outline": None, "fill": None, "fill_alpha": None,
@@ -6471,7 +6575,8 @@ class Viewer(object):
             if chosen["fill"]:
                 new["fill"] = chosen["fill"]
                 new["fill_alpha"] = chosen["fill_alpha"]
-                new["fill_pat"] = old["fill_pat"]
+                if chosen["kind"] == "polygon":
+                    new["fill_pat"] = chosen.get("fill_pat")
         # an absent width/dash reads as 1 px solid: no change to record
         for key, default in (("width", 1), ("dash", 0)):
             if old[key] is None and new[key] == default:
@@ -8022,7 +8127,8 @@ class Viewer(object):
             ("s / Shift+S", "select, newest first / backwards"),
             ("arrows,  Shift+arrows", "move the selection by 1 / 10 px"),
             ("e", "resize anchors, or the text dialog again"),
-            ("Shift+E", "style of the selected shape: color, line, fill"),
+            ("Shift+E", "style of the selected shape: color, line, fill,"
+                        " pattern"),
             ("Delete / BackSpace", "delete the selection"),
             ("u / y", "undo / redo"),
         )),
