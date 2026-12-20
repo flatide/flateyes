@@ -1337,6 +1337,13 @@ CHIP_TEXT = (0xF0, 0xF0, 0xF0)       # #flateyes-status / legend labels
 EXPORT_HIDE = ("shapes", "texts", "rulers", "note", "legend")
 
 
+def _px_round(value):
+    """flateyes.px_round: nearest whole pixel, halves up (round() sends
+    halves to the even neighbour, which the viewer cannot use: its
+    picture moves in the view)."""
+    return int(math.floor(value + 0.5))
+
+
 def _rgba(hex_color, alpha=255):
     """"#RRGGBB" + alpha -> the 4-byte pixel."""
     return bytes((int(hex_color[1:3], 16), int(hex_color[3:5], 16),
@@ -1514,7 +1521,7 @@ class _Layer(object):
 
     def fill_rect(self, x, y, w, h, rgba):
         """Viewer.fill_rect: round, clip, replace."""
-        x, y = int(round(x)), int(round(y))
+        x, y = _px_round(x), _px_round(y)
         w, h = int(round(w)), int(round(h))
         if x < 0:
             w += x
@@ -1730,8 +1737,8 @@ class _Painter(object):
         layer, s = self.layer, self.s
         for row, xa, xb in self._spans(pts):
             bits = rows[int(row / s) % 16]
-            for x in range(max(int(round(xa)), 0),
-                           min(int(round(xb)), layer.width)):
+            for x in range(max(_px_round(xa), 0),
+                           min(_px_round(xb), layer.width)):
                 if (bits >> (15 - int(x / s) % 16)) & 1:
                     layer.blend(x, row, rgba)
 

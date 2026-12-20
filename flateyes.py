@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.32.0"
+VERSION = "1.32.1"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -638,6 +638,15 @@ def image_extensions():
         for fmt in GdkPixbuf.Pixbuf.get_formats():
             _image_extensions.update(fmt.get_extensions())
     return _image_extensions
+
+
+def px_round(value):
+    """Nearest whole pixel, halves up.  Python's round() sends halves to
+    the even neighbour, so a shape at x.5 landed 1 px differently on the
+    picture whenever the picture itself moved by an odd number of screen
+    pixels (re-centered in a 1 px wider window).  This one shifts with
+    any whole-pixel move; fe_embed's _px_round mirrors it."""
+    return int(math.floor(value + 0.5))
 
 
 def natural_key(name):
@@ -5003,8 +5012,8 @@ class Viewer(object):
                          (c, 0, 1, c - 2), (c, c + 3, 1, c - 2)):
                 self.fill_rect(buf, *rect, rgba=self.RULER_CORE)
             self.snap_marker.set_from_pixbuf(buf)
-        self.snap_marker.set_margin_start(max(0, int(round(x)) - 8))
-        self.snap_marker.set_margin_top(max(0, int(round(y)) - 8))
+        self.snap_marker.set_margin_start(max(0, px_round(x) - 8))
+        self.snap_marker.set_margin_top(max(0, px_round(y) - 8))
         self.snap_marker.show()
 
     def image_px_to_widget(self, point):
@@ -5013,10 +5022,29 @@ class Viewer(object):
                 origin[1] + point[1] * self.scale_shown)
 
     def image_px_to_view(self, point):
-        """Image pixels -> coordinates inside the visible viewport."""
+        """Image pixels -> coordinates inside the visible viewport.  The
+        picture moves by whole pixels (scroll_offset), so the overlays
+        take the same offset: with the raw adjustment value a fractional
+        scroll (after a zoom centers on a point, a drag) put shapes a
+        fraction off the picture and changed how they rounded."""
         wx, wy = self.image_px_to_widget(point)
-        return (wx - self.scroll.get_hadjustment().get_value(),
-                wy - self.scroll.get_vadjustment().get_value())
+        sx, sy = self.scroll_offset()
+        return wx - sx, wy - sy
+
+    def pattern_anchor(self):
+        """Where polygon fill patterns start in the view: the top-left
+        pixel of the picture the annotations belong to (the base while
+        comparing layers), as fe_embed's export anchors them.  Anchored
+        to the view instead, the dots shifted against the shape whenever
+        the picture landed elsewhere: a 1 px wider window re-centering a
+        small image, scrolling, a layer growing the canvas."""
+        px, py = 0.0, 0.0
+        if self.layer_mode and self.layers:
+            base = self.layers[0]["pixbuf"]
+            px, py = self.px_from_world((-base.get_width() / 2.0,
+                                         -base.get_height() / 2.0))
+        x, y = self.image_px_to_view((px, py))
+        return px_round(x), px_round(y)
 
     def update_ruler_overlay(self):
         if not self.ruler_active or not self.draw_visible \
@@ -5263,7 +5291,9 @@ class Viewer(object):
 
     @staticmethod
     def fill_rect(buf, x, y, w, h, rgba):
-        x, y, w, h = int(round(x)), int(round(y)), int(round(w)), int(round(h))
+        # px_round, not round(): the spot must not depend on where the
+        # picture sits in the view (lengths are position-free)
+        x, y, w, h = px_round(x), px_round(y), int(round(w)), int(round(h))
         if x < 0:
             w += x
             x = 0
@@ -5319,18 +5349,23 @@ class Viewer(object):
         return strip
 
     @classmethod
-    def fill_polygon_pat(cls, buf, pts, rgba, pat):
+    def fill_polygon_pat(cls, buf, pts, rgba, pat, anchor=(0, 0)):
         """fill_polygon through a 16x16 fill-pattern mask (a floe
         FILL_PATTERNS name or pat:HEX64): on-bits paint rgba, off-bits
         leave the image - a pattern of opaque pixels instead of a
         translucent wash (the floe viewer's DRC error fill).  The
-        pattern anchors to the view origin, MSB = leftmost."""
+        pattern's top-left bit sits at buf pixel anchor (the picture's
+        top-left, see pattern_anchor) and repeats from there, MSB =
+        leftmost."""
         hexs = pat[4:] if pat.startswith("pat:") else FILL_PATTERNS[pat]
         top = max(int(min(p[1] for p in pts)), 0)
         bottom = min(int(max(p[1] for p in pts)) + 1, buf.get_height())
         if bottom <= top:
             return
-        strip = cls._pat_strip(hexs, rgba, buf.get_width())
+        # The strip is one period wider than buf so it can start up to
+        # 15 px left of buf x 0: buf x takes strip x + 16 - ax.
+        ax, ay = anchor[0] % 16, anchor[1]
+        strip = cls._pat_strip(hexs, rgba, buf.get_width() + 16)
         edges = list(zip(pts, pts[1:] + pts[:1]))
         for row in range(top, bottom):
             yc = row + 0.5  # half-open rule: vertices count once
@@ -5340,11 +5375,11 @@ class Viewer(object):
                     xs.append(x1 + (yc - y1) * (x2 - x1) / (y2 - y1))
             xs.sort()
             for i in range(0, len(xs) - 1, 2):
-                x0 = max(int(round(xs[i])), 0)
-                x1 = min(int(round(xs[i + 1])), buf.get_width())
+                x0 = max(px_round(xs[i]), 0)
+                x1 = min(px_round(xs[i + 1]), buf.get_width())
                 if x1 > x0:
                     strip.composite(buf, x0, row, x1 - x0, 1,
-                                    0, row - (row % 16), 1, 1,
+                                    ax - 16, row - (row - ay) % 16, 1, 1,
                                     GdkPixbuf.InterpType.NEAREST, 255)
 
     # -- next-level coverage hint --------------------------------------------
@@ -5770,7 +5805,8 @@ class Viewer(object):
                         shape["fill"], shape.get("fill_alpha", 0x59))
                     if shape.get("fill_pat"):
                         self.fill_polygon_pat(buf, pts, rgba,
-                                              shape["fill_pat"])
+                                              shape["fill_pat"],
+                                              self.pattern_anchor())
                     else:
                         self.fill_polygon(buf, pts, rgba)
                 if not shape.get("outline", True):
