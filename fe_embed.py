@@ -4031,9 +4031,43 @@ def export_main(parser, args, annos, ppu, unit, note, legend):
     return status
 
 
+def join_dash_values(parser, argv):
+    """argv with a dash-led value glued onto its option: '--box',
+    '-100,-100,100,100' -> '--box=-100,-100,100,100'.
+
+    argparse takes a dash-led argument for a value only when it is a lone
+    negative number, so a negative first coordinate read as an unknown
+    option ('expected one argument').  flateyes takes the next argument
+    whatever it is; this gives the same option syntax.  A next argument
+    that is itself one of the parser's options is left alone, so a
+    forgotten value still gets argparse's own error."""
+    takes_value = set(opt for action in parser._actions
+                      if action.nargs != 0 for opt in action.option_strings)
+    known = parser._option_string_actions
+    out = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            out.extend(argv[i:])
+            break
+        if arg in takes_value and i + 1 < len(argv):
+            value = argv[i + 1]
+            if value.startswith("-") and value != "--" \
+                    and value.split("=", 1)[0] not in known:
+                out.append(arg + "=" + value)
+                i += 2
+                continue
+        out.append(arg)
+        i += 1
+    return out
+
+
 def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    if argv is None:
+        argv = sys.argv[1:]
+    args = parser.parse_args(join_dash_values(parser, list(argv)))
     if args.selftest:
         return selftest()
     if not args.png:
@@ -4462,6 +4496,16 @@ def selftest():
     capture = blob[:-12] + layers + blob[-12:]
     check("editing annotations preserves a separate floe2 layer list",
           insert_text(embed_bytes(capture, annos), None) == capture)
+    parser = build_parser()
+    cli = parser.parse_args(join_dash_values(parser, [
+        "--box", "-100,-100,100,100", "--text", "-5,-8,size=20,-x-",
+        "--note", "-dash-led note", "--json", "-", "--", "-a.png"]))
+    check("CLI: a dash-led value as the next argument (negative X1)",
+          [serialize_anno(a) for a in cli.annos]
+          == [serialize_anno(parse_anno_option("box", "-100,-100,100,100")),
+              serialize_anno(parse_anno_option("text", "-5,-8,size=20,-x-"))]
+          and cli.note == "-dash-led note" and cli.json == "-"
+          and cli.png == ["-a.png"])
     _selftest_export(check)
 
     tried_flateyes = False
