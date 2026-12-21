@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -38,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.33.0"
+VERSION = "1.34.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -792,10 +793,62 @@ def capture_planes(path, width, height):
     return manifest, specs
 
 
-def write_png_metadata(path, text):
+def merge_captures(inputs):
+    """Expand main PNGs bottom first. Each capture has its own source
+    numbers and legend order (deck titles can come before geometry)."""
+    specs, entries = [], []
+    size = scale = base = None
+    sources = {}
+    for group, item in enumerate(inputs):
+        path = item["path"]
+        with open(path, "rb") as handle:
+            header = handle.read(24)
+        if len(header) != 24 or header[:16] != PNG_SIGNATURE + b"\0\0\0\rIHDR":
+            raise ValueError("%s: expected a main PNG from --layer-pngs" % path)
+        dims = struct.unpack(">II", header[16:])
+        if size is not None and size != dims:
+            raise ValueError("%s: different pixel dimensions; use the same "
+                             "--bbox and --px for all captures" % path)
+        size = dims
+        try:
+            manifest, parts = capture_planes(path, *dims)
+        except ValueError as exc:
+            raise ValueError("%s: %s" % (path, exc)) from exc
+        if not parts:
+            raise ValueError("%s: need a nonempty --layer-pngs capture "
+                             "and its .layers folder" % path)
+        meta = Viewer.parse_metadata((read_png_metadata(path) or "").splitlines())
+        if base is None:
+            base = meta
+        if meta["ppu"] is not None:
+            unit = meta["unit"] or "um"
+            if scale and (unit != scale[1] or not math.isclose(
+                    meta["ppu"], scale[0], rel_tol=1e-8)):
+                raise ValueError("%s: different scale; use the same --bbox "
+                                 "and --px for all captures" % path)
+            scale = (meta["ppu"], unit)
+        if not layer_legend_rows(parts[0]["path"], meta["legend"], manifest):
+            raise ValueError("%s: missing or mismatched layer legend" % path)
+        for spec, plane in zip(parts, reversed(manifest["layers"])):
+            key = (group, plane["source"])
+            spec["plane"] = dict(
+                plane, source=sources.setdefault(key, len(sources)),
+                legend_index=len(entries) + plane["legend_index"])
+            specs.append(spec)
+        entries.extend(meta["legend"])
+    return specs, entries, base, size
+
+
+def png_chunk(kind, body):
+    return (struct.pack(">I", len(body)) + kind + body
+            + struct.pack(">I", zlib.crc32(body, zlib.crc32(kind))))
+
+
+def write_png_metadata(path, text, layer_list=None):
     """Rewrite the PNG at path with our iTXt chunk inserted before IEND
     (a previous flateyes chunk is dropped; text=None just removes it).
-    Pixel chunks are copied verbatim; the swap is atomic via os.replace,
+    layer_list is for newly encoded composites only. Ordinary annotation
+    saves preserve the layer list. The swap is atomic via os.replace,
     so an interrupted save never corrupts the original."""
     with open(path, "rb") as handle:
         blob = handle.read()
@@ -819,8 +872,9 @@ def write_png_metadata(path, text):
                 # language tag and translated keyword, then the text
                 body = (PNG_META_KEYWORD + b"\x00\x00\x00\x00\x00"
                         + text.encode("utf-8"))
-                out.append(struct.pack(">I", len(body)) + b"iTXt" + body
-                           + struct.pack(">I", zlib.crc32(b"iTXt" + body)))
+                out.append(png_chunk(b"iTXt", body))
+            if layer_list is not None:
+                out.append(png_chunk(b"iTXt", LAYER_HEADER + layer_list))
             out.append(blob[pos:])  # IEND and any trailing bytes verbatim
             done = True
             break
@@ -921,6 +975,12 @@ def layer_center(layers, spots, bounds):
             by + bh / 2.0 - spots[0][1] - base.get_height() / 2.0)
 
 
+def paint_layer(dest, src, dx=0, dy=0, opacity=100):
+    src.composite(dest, dx, dy, src.get_width(), src.get_height(),
+                  dx, dy, 1.0, 1.0, GdkPixbuf.InterpType.NEAREST,
+                  int(round(opacity * 255 / 100.0)))
+
+
 def compose_layers(layers, spots, bounds):
     """The visible layers alpha-blended bottom up into a pixbuf of the
     bounds (GdkPixbuf's composite: C code, exact at 100%), or None when
@@ -949,12 +1009,110 @@ def compose_layers(layers, spots, bounds):
             return None
         dest.fill(0x00000000)
     for layer, (x, y) in shown:
-        src = layer["pixbuf"]
-        dx, dy = x - bx, y - by
-        src.composite(dest, dx, dy, src.get_width(), src.get_height(),
-                      dx, dy, 1.0, 1.0, GdkPixbuf.InterpType.NEAREST,
-                      int(round(layer["opacity"] * 255 / 100.0)))
+        paint_layer(dest, layer["pixbuf"], x - bx, y - by, layer["opacity"])
     return dest
+
+
+def write_view_plane(path, layer, size, origin):
+    """Save the actual pixels held by the window, including edits to
+    position and opacity. capture_planes expects a single RGBA8 IDAT."""
+    width, height = size
+    src = layer["pixbuf"]
+    dx, dy = (v - start for v, start in zip(layer["offset"], origin))
+    if dx or dy or layer["opacity"] != 100 or \
+            (src.get_width(), src.get_height()) != size:
+        canvas = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8,
+                                      width, height)
+        canvas.fill(0)
+        paint_layer(canvas, src, dx, dy, layer["opacity"])
+        src = canvas
+    stride = src.get_rowstride()
+    pixels = memoryview(src.get_pixels())
+    stream = zlib.compressobj()
+    data = bytearray()
+    for y in range(height):
+        data.extend(stream.compress(b"\0"))
+        data.extend(stream.compress(pixels[y * stride:y * stride + width * 4]))
+    data.extend(stream.flush())
+    with open(path, "wb") as out:
+        out.write(PNG_SIGNATURE)
+        out.write(png_chunk(b"IHDR", struct.pack(">II5B", width, height,
+                                                  8, 6, 0, 0, 0)))
+        out.write(png_chunk(b"IDAT", data))
+        out.write(png_chunk(b"IEND", b""))
+    return zlib.crc32(data, zlib.crc32(b"IDAT"))
+
+
+def save_merged(path, layers, entries, metadata, size, composite=None,
+                origin=(0, 0)):
+    """Write a new, independently reopenable capture. In batch mode
+    only the destination and one decoded plane need to fit in memory."""
+    folder = path + ".layers"
+    if os.path.lexists(path) or os.path.lexists(folder):
+        raise ValueError("choose a new name: %s or its .layers folder exists"
+                         % path)
+    layers = [layer for layer in layers if layer.get("visible", True)
+              and layer["opacity"] > 0]
+    if not layers or any("plane" not in layer for layer in layers):
+        raise ValueError("show at least one capture layer and hide any "
+                         "extra comparison images before saving")
+    # A removed or hidden plane loses its row. Never match on layer ID
+    # or label: either can repeat across inputs.
+    rows = sorted(layer["plane"]["legend_index"] for layer in layers)
+    renumber = {row: i for i, row in enumerate(rows)}
+    legend = [serialize_legend_entry(entries[row]) for row in rows]
+    lines = [line for line in metadata if not line.startswith("legend=")]
+    lines.extend("legend=" + line for line in legend)
+    text = "# flateyes annotations\n" + "\n".join(lines) + "\n"
+    batch = composite is None
+    if batch:
+        composite = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8,
+                                         *size)
+        composite.fill(0)
+    with tempfile.TemporaryDirectory(prefix=".flateyes-",
+                                     dir=os.path.dirname(path)) as tmp:
+        main = os.path.join(tmp, "merged.png")
+        parts = main + ".layers"
+        os.mkdir(parts)
+        planes = []
+        for index, layer in enumerate(layers):
+            p = layer["plane"]
+            row = renumber[p["legend_index"]]
+            name = "%06d-s%d-%d_%d.png" % (len(layers) - index, p["source"],
+                                           p["layer"], p["datatype"])
+            part = os.path.join(parts, name)
+            if batch:
+                # Decode the very copy we publish. Keep its original
+                # single IDAT and check it against the input list below.
+                shutil.copyfile(layer["path"], part)
+                src = GdkPixbuf.Pixbuf.new_from_file(part)
+                if (src.get_width(), src.get_height()) != size:
+                    raise ValueError("layer size changed: " + layer["path"])
+                paint_layer(composite, src)
+                del src
+                crc = p["idat_crc32"]
+            else:
+                crc = write_view_plane(part, layer, size, origin)
+            planes.append(dict(file=name, source=p["source"], layer=p["layer"],
+                               datatype=p["datatype"], idat_crc32=crc,
+                               legend=legend[row], legend_index=row))
+        manifest = dict(format="floe2-layer-pngs-1", order="top-first",
+                        merged=True, layers=planes[::-1])
+        encoded = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+        with open(os.path.join(parts, "layers.json"), "wb") as handle:
+            handle.write(encoded)
+        write_png_metadata(os.path.join(parts, planes[0]["file"]), text)
+        composite.savev(main, "png", [], [])
+        write_png_metadata(main, text, encoded)
+        if not capture_planes(main, *size)[1]:
+            raise ValueError("could not verify the merged capture")
+        os.rename(parts, folder)
+        try:
+            os.link(main, path)  # publish last, never replace another file
+        except OSError:
+            os.rename(folder, parts)
+            raise
+    return len(layers)
 
 
 # Layer diff ("x"): which pixels of two layers differ where they sit now.
@@ -1179,6 +1337,21 @@ def export_composite(specs, out_path, ppu=None, unit=None, note=None,
     the base's saved annotations, PPU, note and text legend, this
     command's -p/-u/--note/-l/DRAW options over them, all moved to the
     composite's own center.  Returns the exit code."""
+    if specs[0].get("merge"):
+        try:
+            parts, entries, base, size = merge_captures(specs)
+            lines = Viewer.metadata_lines(
+                ppu if ppu is not None else base["ppu"],
+                unit or base["unit"] or "um",
+                note.strip() if note and note.strip() else base["note"],
+                [], base["annos"] + list(annos))
+            count = save_merged(out_path, parts, entries, lines, size)
+        except (GLib.Error, OSError, ValueError, MemoryError) as exc:
+            sys.stderr.write("%s: --merge-layers: %s\n" % (APP, exc))
+            return 1
+        sys.stdout.write("%s: %dx%d, %d layers\n" % (
+            out_path, size[0], size[1], count))
+        return 0
     layers = []
     for index, spec in enumerate(specs):
         try:
@@ -1327,6 +1500,7 @@ class Viewer(object):
         # so zooming, tiles, edge snap and captures work on what is shown.
         self.layer_mode = False
         self.capture_layers = False  # opened via a composite PNG
+        self.merge_base_legend = None
         self.layers = []            # [{path, pixbuf, visible, opacity,
                                     # offset}] bottom first; opacity 0-100,
                                     # offset px off the centered spot
@@ -1859,7 +2033,8 @@ class Viewer(object):
         if levels is None and not stack and os.path.isdir(first_path):
             start_folder = os.path.abspath(first_path)
         if start_folder is None:
-            error = self.load_layered(first_path, first_legend, stack=stack,
+            error = self.load_layered(first_path, first_legend, ppu, unit,
+                                      stack=stack,
                                       levels=levels,
                                       legend_entries=legend_entries,
                                       layers=layers)
@@ -1939,6 +2114,20 @@ class Viewer(object):
                      layers=None):
         """load(), then stack the other layers over it.  Every layer
         image decodes first, so a bad one leaves the window untouched."""
+        if layers and layers[0].get("merge"):
+            try:
+                specs, entries, base, _ = merge_captures(layers)
+            except (OSError, ValueError, MemoryError) as exc:
+                return "ERR --merge-layers: %s" % exc
+            decoded, error = self.decode_layers(specs)
+            if error:
+                return error
+            result = self.load(path, ppu=ppu, unit=unit,
+                               legend_entries=entries, auto_layers=False)
+            if result != "OK":
+                return result
+            self.merge_base_legend = base["legend"]
+            return self.attach_layers(decoded)
         decoded = None
         if layers and len(layers) > 1:
             decoded, error = self.decode_layers(layers[1:])
@@ -2082,6 +2271,11 @@ class Viewer(object):
                 self.path, self.pixbuf.get_width(), self.pixbuf.get_height())
             if specs is None:
                 return
+            if manifest.get("merged") is True and self.legend_pixbuf is None \
+                    and layer_legend_rows(specs[0]["path"], self.legend_entries,
+                                          manifest):
+                for spec, plane in zip(specs, reversed(manifest["layers"])):
+                    spec["plane"] = plane
             planes, error = self.decode_layers(specs)
             if error:
                 raise ValueError(error)
@@ -3009,7 +3203,10 @@ class Viewer(object):
         name = os.path.basename(self.path or "")
         if self.capture_layers:
             count = len(self.layers)
-            name += " (1 layer)" if count == 1 else " (%d layers)" % count
+            if self.merge_base_legend is not None:
+                name += " (merged, %d layers)" % count
+            else:
+                name += " (1 layer)" if count == 1 else " (%d layers)" % count
         elif self.layer_mode:  # the base's name: its annotations are shown
             if len(self.layers) == 2:
                 name += " + " + os.path.basename(self.layers[1]["path"])
@@ -3089,13 +3286,16 @@ class Viewer(object):
         opacity = spec.get("opacity")
         if opacity is None:
             opacity = int(round(100.0 / (index + 1)))
-        return {"path": os.path.abspath(path), "pixbuf": pixbuf,
-                "visible": True, "opacity": opacity,
-                "offset": tuple(spec.get("offset") or (0, 0))}
+        layer = {"path": os.path.abspath(path), "pixbuf": pixbuf,
+                 "visible": True, "opacity": opacity,
+                 "offset": tuple(spec.get("offset") or (0, 0))}
+        if "plane" in spec:
+            layer["plane"] = spec["plane"]
+        return layer
 
     def browsable_capture(self):
         """Keep ,/. for DRC sequences until Ctrl+L adds a comparison."""
-        return self.capture_layers and not any(
+        return self.capture_layers and self.merge_base_legend is None and not any(
             layer.get("added") for layer in self.layers)
 
     def attach_layers(self, decoded, base_spec=None, capture=None):
@@ -3113,14 +3313,15 @@ class Viewer(object):
             self.levels[0]["pixbuf"] = self.pixbuf = still
             self.rendered_size = None
         if not self.layer_mode:
-            self.capture_layers = capture is not None
+            self.capture_layers = (capture is not None or
+                                   self.merge_base_legend is not None)
             if self.capture_layers:
                 (base_spec, base), decoded = decoded[0], decoded[1:]
                 base_path = base_spec["path"]
             else:
                 base, base_path = self.levels[0]["pixbuf"], self.path
             self.layers = [self.new_layer(base_path, base, 0, base_spec)]
-            if self.legend_pixbuf is None:
+            if self.legend_pixbuf is None and "plane" not in self.layers[0]:
                 self.legend_row_by_path = layer_legend_rows(
                     base_path, self.legend_entries, capture)
             self.layer_mode = True
@@ -3131,7 +3332,7 @@ class Viewer(object):
                                (0, 0))
         for spec, pixbuf in decoded:
             layer = self.new_layer(spec["path"], pixbuf, len(self.layers), spec)
-            if self.capture_layers and capture is None:
+            if self.capture_layers and capture is None and "plane" not in spec:
                 layer["added"] = True
             self.layers.append(layer)
         self.layer_active = len(self.layers) - 1
@@ -3149,6 +3350,7 @@ class Viewer(object):
             self.diff_pending = None
         self.layer_mode = False
         self.capture_layers = False
+        self.merge_base_legend = None
         self.layers = []
         self.legend_row_by_path = {}
         self.layer_by_legend_row = {}
@@ -3275,7 +3477,8 @@ class Viewer(object):
         or repeated file needs the panel so every layer has its own switch."""
         self.layer_by_legend_row = {}
         for index, layer in enumerate(self.layers):
-            row = self.legend_row_by_path.get(layer["path"])
+            row = (layer["plane"]["legend_index"] if "plane" in layer
+                   else self.legend_row_by_path.get(layer["path"]))
             if row is None or row in self.layer_by_legend_row:
                 self.layer_by_legend_row.clear()
                 break
@@ -3882,7 +4085,7 @@ class Viewer(object):
         else:
             self.show_toast("%d layers added" % len(paths))
 
-    def ask_save_png(self, title, name, pixbuf, meta=None):
+    def ask_save_png(self, title, name, pixbuf, meta=None, merge=None):
         """Save pixbuf as a PNG file picked in a dialog that starts next
         to the image (home when that folder is read-only); meta = the
         metadata lines to embed, as Ctrl+S would."""
@@ -3906,14 +4109,20 @@ class Viewer(object):
         if response != Gtk.ResponseType.OK or not path:
             return
         try:
-            pixbuf.savev(path, "png", [], [])
-            if meta:
-                write_png_metadata(path, "# flateyes annotations\n"
-                                   + "\n".join(meta) + "\n")
+            if merge is not None:
+                layers, entries, origin = merge
+                save_merged(path, layers, entries, meta,
+                            (pixbuf.get_width(), pixbuf.get_height()),
+                            pixbuf, origin)
+            else:
+                pixbuf.savev(path, "png", [], [])
+                if meta:
+                    write_png_metadata(path, "# flateyes annotations\n"
+                                       + "\n".join(meta) + "\n")
         except GLib.Error as exc:
             self.show_toast("save failed: %s" % exc.message)
             return
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, MemoryError) as exc:
             self.show_toast("save failed: %s" % exc)
             return
         self.show_toast("saved %dx%d  %s" % (pixbuf.get_width(),
@@ -3942,9 +4151,14 @@ class Viewer(object):
         self.flush_layers()
         cx, cy = self.levels[0]["center"]
         stem = os.path.splitext(os.path.basename(self.path or "layers"))[0]
+        merge = None
+        if "plane" in self.layers[0]:
+            _, bounds = layer_layout(self.layers)
+            merge = ([layer.copy() for layer in self.layers],
+                     self.legend_entries, bounds[:2])
         self.ask_save_png("Save Composite", stem + "_composite.png",
                           self.pixbuf,
-                          self.serialize_annotations(shift=(-cx, -cy)))
+                          self.serialize_annotations(shift=(-cx, -cy)), merge)
 
     # -- legend overlay ------------------------------------------------------
 
@@ -4034,8 +4248,12 @@ class Viewer(object):
                    GLib.markup_escape_text(entry["label"])))
             tip = None
             if layer is not None:
+                filename = os.path.basename(layer["path"])
+                if self.merge_base_legend is not None:
+                    parent = os.path.basename(os.path.dirname(layer["path"]))
+                    filename = os.path.join(parent, filename)
                 tip = "layer %d: %s\nclick: show / hide%s" % (
-                    index + 1, os.path.basename(layer["path"]),
+                    index + 1, filename,
                     "  (key %d)" % (index + 1) if index < 9 else "")
             for box in self.legend_cells[row]:
                 if box.get_tooltip_text() != tip:
@@ -4429,7 +4647,12 @@ class Viewer(object):
         """PNG branch of save_annotations: embed the metadata into the
         viewed PNG itself, so a copied file carries its annotations along.
         With nothing to embed, an existing chunk is removed."""
-        lines = self.serialize_annotations()
+        # Ctrl+S targets the first input, never put the other captures'
+        # legend rows into it. Keep the on-screen baseline unchanged.
+        baseline = lines = self.serialize_annotations()
+        if self.merge_base_legend is not None:
+            lines = self.metadata_lines(self.ppu, self.unit, self.note,
+                                        self.merge_base_legend, self.annotations)
         text = ("# flateyes annotations\n" + "\n".join(lines) + "\n") \
             if lines else None
         if text is None and not self.embedded_meta:
@@ -4446,7 +4669,7 @@ class Viewer(object):
                 os.unlink(stale)  # sidecar left behind by an older build
             except OSError:
                 pass
-        self.saved_meta = lines
+        self.saved_meta = baseline
         self.update_dirty()
         if text is None:
             self.show_toast("embedded annotations removed")
@@ -9092,7 +9315,7 @@ class Viewer(object):
             legend_entries = None
             stack = False
             inline = []   # ppu=/center= after a level= bind to that level
-            layers = []   # opacity=/offset= after a layer= bind to it
+            layers = []   # layer= compares bitmaps, capture= expands planes
             annos = []    # annotations to draw once the image is open
             bad = None
             for field in fields[1:]:
@@ -9132,6 +9355,8 @@ class Viewer(object):
                             bad = "ERR bad center: %s" % value
                 elif key == "unit":
                     unit = value or None
+                elif key == "capture":
+                    layers.append({"path": value, "merge": True})
                 elif key == "layer":
                     layers.append({"path": value, "opacity": None,
                                    "offset": None})
@@ -9168,8 +9393,14 @@ class Viewer(object):
                     except ValueError:
                         bad = "ERR bad %s: %s" % (key, value)
                 # unknown keys are ignored for forward compatibility
+            if b"\n" not in data and any(layer.get("merge") for layer in layers):
+                bad = "ERR incomplete capture list"
             if bad:
                 reply = bad
+            elif any(layer.get("merge") for layer in layers) and (
+                    len(layers) < 2 or legend or legend_entries or
+                    not all(layer.get("merge") for layer in layers)):
+                reply = "ERR expected two or more captures with their own legends"
             elif layers:
                 reply = self.open_request(layers[0]["path"], legend, ppu,
                                           unit, annos=annos, note=note,
@@ -9211,6 +9442,7 @@ def usage(stream):
         "                 IMAGE_FILE [--opacity PCT] [--offset X,Y]\n"
         "                 IMAGE_FILE [--opacity PCT] [--offset X,Y] ...\n"
         "                 [--composite OUT.png]\n"
+        "       %s --merge-layers A.png B.png ... [--composite OUT.png]\n"
         "\n"
         "Opens IMAGE_FILE in a viewer window on $DISPLAY.  If a viewer is\n"
         "already running on that display, the image replaces the one in the\n"
@@ -9272,6 +9504,12 @@ def usage(stream):
         "  --offset X,Y              shift the IMAGE_FILE right before it\n"
         "                            by whole pixels off the centered spot\n"
         "                            (x right, y down)\n"
+        "  --merge-layers            stack floe2 --layer-pngs captures at\n"
+        "                            100%%, first on bottom, with all legend\n"
+        "                            switches in input order. Use the same\n"
+        "                            --bbox and --px. With --composite,\n"
+        "                            give a new name for the PNG and its\n"
+        "                            .layers folder (no window needed)\n"
         "  --composite OUT.png       with -c: write the blend of the layers\n"
         "                            to OUT.png and exit, no window (no X\n"
         "                            display needed) - what Layers > Save\n"
@@ -9405,7 +9643,7 @@ def usage(stream):
         "      F1 About,\n"
         "      q quit - with unsaved annotations (the title shows\n"
         "        *name) a dialog asks to save/discard/cancel first\n"
-        % (APP, APP, APP, APP,
+        % (APP, APP, APP, APP, APP,
            "/".join(name for name, _ in Viewer.PALETTE)))
 
 
@@ -9419,7 +9657,7 @@ def parse_args(args):
     """
     legend = ppu = unit = stack_file = note = composite = None
     json_ppu = json_unit = json_note = json_legend = None
-    multi = compare = False
+    multi = compare = merge = False
     levels = []
     annos = []
     paths = []
@@ -9435,6 +9673,8 @@ def parse_args(args):
             multi = True
         elif arg in ("-c", "--compare"):
             compare = True
+        elif arg == "--merge-layers":
+            merge = True
         elif arg in ("-l", "--legend", "-p", "--ppu", "-u", "--unit",
                      "-s", "--stack", "--level", "--center",
                      "--box", "--ellipse", "--line", "--path", "--polygon",
@@ -9565,7 +9805,20 @@ def parse_args(args):
         unit = json_unit
     if note is None and json_note is not None:
         note = json_note.replace("\t", " ")  # request protocol safety
-    if compare:
+    if merge:
+        if len(paths) < 2 or stack_file is not None or levels:
+            sys.stderr.write("%s: --merge-layers needs two or more main "
+                             "PNGs from floe2 --layer-pngs\n" % APP)
+            return 2
+        if legend is not None or json_legend is not None or any(
+                spec["opacity"] is not None or spec["offset"] is not None
+                for spec in specs):
+            sys.stderr.write("%s: --merge-layers uses the captures' legends, "
+                             "100%% opacity and no offsets\n" % APP)
+            return 2
+        for spec in specs:
+            spec["merge"] = True
+    if compare or merge:
         if stack_file is not None or levels:
             sys.stderr.write("%s: -c compares plain images; it does not "
                              "combine with -s/--level\n" % APP)
@@ -9691,6 +9944,9 @@ def main(argv):
                     fields.append("center=%.10g,%.10g" % meta["center"])
         if layers is not None:
             for spec in layers:
+                if spec.get("merge"):
+                    fields.append("capture=%s" % spec["path"])
+                    continue
                 fields.append("layer=%s" % spec["path"])
                 if spec["opacity"] is not None:
                     fields.append("opacity=%d" % spec["opacity"])
@@ -9701,6 +9957,12 @@ def main(argv):
         if note is not None:
             fields.append("note=%s" % Viewer.escape_meta(note))
         request = "\t".join(fields)
+        if layers and layers[0].get("merge") and (
+                len(request.encode("utf-8")) >= 65536 or
+                any(c in spec["path"] for spec in layers for c in "\t\r\n")):
+            sys.stderr.write("%s: cannot forward this capture list; "
+                             "use --multi to open a new window\n" % APP)
+            return 2
         for _ in range(5):
             code = try_forward(addr, request)
             if code is not None:

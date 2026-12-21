@@ -106,6 +106,9 @@ DISPLAY=:1 flateyes -c before.png after.png
 DISPLAY=:1 flateyes -c ref.png cap.png --opacity 40 --offset 3,-2
 # 창 없이 합성 결과만 PNG로 저장하고 종료 (X 디스플레이 불필요)
 flateyes -c ref.png cap.png --opacity 40 --composite overlay.png
+# floe2 캡처의 레이어와 범례를 입력 순서대로 합성
+DISPLAY=:1 flateyes --merge-layers A.png B.png
+flateyes --merge-layers A.png B.png --composite merged.png
 
 # 다중 배율 스택(mip-map 방식) 표시
 DISPLAY=:1 flateyes --stack /path/to/site.tds
@@ -815,6 +818,42 @@ flateyes chip.png
   Layers·File·Edit 메뉴와 단축키로 그대로 쓸 수 있다. diff의 허용
   오차(tolerance) 슬라이더와 비교 결과 문구는 범례가 패널을 대신할 때는 보이지 않는다.
 
+**여러 floe2 캡처의 레이어와 범례 합성 (`--merge-layers`)**
+
+서로 다른 Jobdeck을 같은 좌표로 겹쳐 보려면 각 덱을 같은 `--bbox`와
+`--px`로 캡처한다. FlatEyes에는 각 캡처의 **메인 PNG**를 입력 순서대로 준다.
+
+```sh
+export FLOE_DECK_TITLES=off
+floe2 render A.jb --level 5 --mode level --bbox 0,0,152400,152400 \
+    --px 2000x2000 --legend-style cyan:solid --layer-pngs --out A.png
+floe2 render B.jb --level 6 --mode level --bbox 0,0,152400,152400 \
+    --px 2000x2000 --legend-style green:speckle --layer-pngs --out B.png
+
+# A 위에 B를 겹쳐 보기
+flateyes --merge-layers A.png B.png
+
+# 창 없이 저장한 뒤 나중에 다시 열기
+flateyes --merge-layers A.png B.png --composite merged.png
+flateyes merged.png
+```
+
+- 두 장 이상을 받는다. 각 `.png.layers/` 폴더의 투명 레이어를 불투명도
+  100%로 겹친다. 그림은 아래에서 위로 A, B 순이고 범례는 위에서 아래로
+  A의 범례, B의 범례 순이다. 캡처 내의 범례 순서와 색·무늬가 유지된다.
+  다른 캡처가 완전히 가린 레이어도 남고, 이름과 번호가 같은 줄도 따로 켜고 끌 수 있다.
+- 픽셀 크기가 다르거나 양쪽에 기록된 축척이 다르면 거절한다. PNG에는
+  원점이 없어 같은 크기와 축척으로 다른 위치를 찍은 경우는 구별할 수 없다.
+  각 입력에는 범례와 연결된 레이어가 한 개 이상 있어야 한다.
+- 주석·노트·측정 배율은 첫 입력을 따른다. 합성 중 `Ctrl+S`는 첫 PNG에
+  주석을 저장하며 그 PNG의 원래 범례를 유지한다. `-l`, JSON 범례,
+  `--opacity`, `--offset`을 지정하려면 기존 `-c` 비교를 쓴다.
+- `--composite`는 **새 이름**으로 메인 PNG와 `.layers/` 폴더를 만든다.
+  둘만 함께 복사하면 원본 없이도 범례로 레이어를 켜고 끌 수 있다.
+  이 합성 화면에서 **Layers > Save Composite…**로 저장하면 현재 켜진
+  레이어와 해당 범례만 남고, 위치와 불투명도 조정도 반영된다.
+  `Ctrl+L`로 더한 일반 비교 이미지는 끄거나 제거한 뒤 저장한다.
+
 | 키 | 동작 |
 |---|---|
 | `1` ~ `9` | 해당 번호 레이어 켜기/끄기 (1 = 기준 레이어). 같은 키를 번갈아 눌러 깜빡임 비교 |
@@ -872,7 +911,7 @@ flateyes chip.png
   건너뛰고, 다른 줄만 한 줄을 큰 정수 하나로 다뤄 C 수준에서 비교한다 (numpy
   불필요).
 
-**명령줄로 합성본 내보내기 (`--composite`)** — 창을 띄우지 않고 레이어 합성
+**일반 비교의 합성본 내보내기 (`-c --composite`)** — 창을 띄우지 않고 레이어 합성
 결과를 PNG로 저장한 뒤 바로 끝난다. GdkPixbuf만 쓰므로 X 디스플레이가 없는
 환경(배치 작업, `DISPLAY` 미설정)에서도 동작하고, 실행 중인 뷰어와도 무관하다.
 

@@ -40,6 +40,7 @@ class LayerLegendTest(unittest.TestCase):
         # Keep the actual attachment, removal, click and legend sync paths.
         view = object.__new__(fe.Viewer)
         view.stack_mode = view.layer_mode = False
+        view.merge_base_legend = None
         view.path = str(self.folder / "A.png")
         view.pixbuf = Mock()
         view.levels = [{"pixbuf": view.pixbuf}]
@@ -122,8 +123,8 @@ class LayerLegendTest(unittest.TestCase):
         self.manifest.write_text("{")
         self.assertTrue(self.compare().layer_panel_shown())
 
-    def make_capture(self):
-        main = self.folder / "two layers.png"
+    def make_capture(self, filename="two layers.png"):
+        main = self.folder / filename
         folder = self.folder / (main.name + ".layers")
         folder.mkdir()
         doc = {"format": "floe2-layer-pngs-1", "order": "top-first", "layers": []}
@@ -192,3 +193,127 @@ class LayerLegendTest(unittest.TestCase):
             fe.capture_planes(str(main), 2, 2)
         folder.rename(self.folder / "elsewhere")
         self.assertEqual(fe.capture_planes(str(main), 2, 2), (None, None))
+
+    def merge_inputs(self):
+        a, _, _ = self.make_capture("first.png")
+        b, _, _ = self.make_capture("second.png")
+        for path in (a, b):
+            fe.write_png_metadata(str(path), "ppu=1\nunit=um\nnote=" + path.name
+                                  + "\nlegend=" + "\nlegend=".join(self.lines[:2]))
+        return a, b
+
+    def test_merge_keeps_plane_identity_and_base_annotations(self):
+        a, b = self.merge_inputs()
+        # Identical labels, layer IDs and basenames inside the two folders.
+        # Each input's first row is its top plane, as for a deck title.
+        specs = fe.parse_args(["--merge-layers", str(a), str(b)])[-2]
+        self.lines = self.lines[:2] * 2
+        view = self.compare()
+        view.layer_mode = False
+        view.path = str(a)
+        view.load = Mock(return_value="OK")
+        view.decode_layers = lambda parts: ([(part, Mock()) for part in parts], None)
+        self.assertEqual(view.load_layered(str(a), layers=specs), "OK")
+        self.assertEqual(view.load.call_args[1]["legend_entries"], view.legend_entries)
+        self.assertFalse(view.browsable_capture())
+        self.assertEqual([l["opacity"] for l in view.layers], [100] * 4)
+        for row, index in enumerate([1, 0, 3, 2]):
+            self.assertTrue(view.on_legend_entry_press(None, self.press, row))
+            self.assertEqual([i for i, layer in enumerate(view.layers)
+                              if not layer["visible"]], [index])
+            view.toggle_layer(index)
+        view.annotation_paths = lambda: []
+        view.is_png = True
+        view.note, view.ppu, view.unit, view.annotations = "saved", 1, "um", []
+        view.update_dirty = Mock()
+        view.save_annotations()
+        saved = fe.Viewer.parse_metadata(fe.read_png_metadata(str(a)).splitlines())
+        self.assertEqual(saved["note"], "saved")
+        self.assertEqual(saved["legend"], view.legend_entries[:2])
+        self.assertEqual(view.saved_meta, view.serialize_annotations())
+        self.assertIn("note=second.png", fe.read_png_metadata(str(b)))
+
+    def test_forward_merge_sends_only_main_paths_and_keeps_compare_separate(self):
+        a, b = map(str, self.merge_inputs())
+        with patch.dict(fe.os.environ, DISPLAY=":1"), \
+                patch.object(fe, "try_forward", return_value=0) as forward:
+            self.assertEqual(fe.main(["flateyes", "--merge-layers", a, b]), 0)
+            request = forward.call_args[0][1]
+            self.assertEqual(request, "\tcapture=" + a + "\tcapture=" + b)
+            self.assertEqual(fe.main(["flateyes", "-c", a, b]), 0)
+            self.assertEqual(forward.call_args[0][1], "\tlayer=" + a + "\tlayer=" + b)
+        view = self.compare()
+        conn = Mock()
+        conn.recv.return_value = request.encode("utf-8") + b"\n"
+        view.server_sock = Mock()
+        view.server_sock.accept.return_value = (conn, None)
+        view.present = Mock()
+        view.open_request = Mock(return_value="OK")
+        view.on_incoming(None, None)
+        conn.sendall.assert_called_once_with(b"OK\n")
+        self.assertEqual(view.open_request.call_args[1]["layers"],
+                         [{"path": a, "merge": True}, {"path": b, "merge": True}])
+
+    def test_merge_refuses_unmatched_inputs_before_replacing_the_view(self):
+        a, b = self.merge_inputs()
+        view = self.compare()
+        view.load = Mock()
+        specs = fe.parse_args(["--merge-layers", str(a), str(b)])[-2]
+        for bad, reason in [("ppu=3", "scale"), ("legend=box red solid A", "legend")]:
+            fe.write_png_metadata(str(b), bad)
+            self.assertIn(reason, view.load_layered(str(a), layers=specs))
+        b.write_bytes(fe_embed._sample_png(3, 2))
+        self.assertIn("dimensions", view.load_layered(str(a), layers=specs))
+        b.write_bytes(fe_embed._sample_png(2, 2))
+        self.assertIn("--layer-pngs", view.load_layered(str(a), layers=specs))
+        view.load.assert_not_called()
+
+    def test_export_merge_and_reopen_without_originals(self):
+        try:
+            import gi
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf, GLib
+        except (ImportError, ValueError):
+            self.skipTest("GdkPixbuf unavailable")
+        a, b = self.merge_inputs()
+        out = self.folder / "output.png"
+        # Use the actual batch path and the window's edited-plane writer.
+        with patch.multiple(fe, GdkPixbuf=GdkPixbuf, GLib=GLib):
+            specs = fe.parse_args(["--merge-layers", str(a), str(b)])[-2]
+            self.assertEqual(fe.export_composite(specs, str(out)), 0)
+            with self.assertRaises(ValueError):
+                fe.save_merged(str(out), [], [], [], (2, 2))
+            for path in (a, b):
+                path.unlink()
+                Path(str(path) + ".layers").rename(self.folder / path.stem)
+            manifest, parts = fe.capture_planes(str(out), 2, 2)
+            self.assertEqual(manifest, json.loads(
+                (self.folder / "output.png.layers" / "layers.json").read_text()))
+            self.assertEqual([p["source"] for p in manifest["layers"]], [1, 1, 0, 0])
+            meta = fe.Viewer.parse_metadata(fe.read_png_metadata(str(out)).splitlines())
+            self.assertEqual(meta["note"], "first.png")
+            rows = fe.layer_legend_rows(parts[0]["path"], meta["legend"], manifest)
+            self.assertEqual([rows[s["path"]] for s in parts], [1, 0, 3, 2])
+            self.lines = self.lines[:2] * 2
+            view = self.compare()
+            view.layer_mode = False
+            view.path = str(out)
+            view.pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(out))
+            view.open_capture_layers()
+            self.assertTrue(view.browsable_capture())
+            self.assertEqual([view.legend_entry_layer(i) for i in range(4)],
+                             [1, 0, 3, 2])
+            layers = view.layers
+            layers[1]["visible"] = False
+            layers[3].update(offset=(-1, 0), opacity=50)
+            spots, bounds = fe.layer_layout(layers)
+            image = fe.compose_layers(layers, spots, bounds)
+            edited = str(self.folder / "edited.png")
+            fe.save_merged(edited, layers, view.legend_entries, [], bounds[2:],
+                           image, bounds[:2])
+            doc, parts = fe.capture_planes(edited, 3, 2)
+            self.assertEqual([p["legend_index"] for p in doc["layers"]], [1, 2, 0])
+            saved = [fe.Viewer.new_layer(s["path"], GdkPixbuf.Pixbuf.new_from_file(
+                s["path"]), i, s) for i, s in enumerate(parts)]
+            reopened = fe.compose_layers(saved, *fe.layer_layout(saved))
+            self.assertEqual(image.get_pixels(), reopened.get_pixels())
