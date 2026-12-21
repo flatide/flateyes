@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.34.1"
+VERSION = "1.35.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -981,11 +981,16 @@ def paint_layer(dest, src, dx=0, dy=0, opacity=100):
                   int(round(opacity * 255 / 100.0)))
 
 
-def compose_layers(layers, spots, bounds):
+# Under floe2 layer planes (transparent outside their shapes), on screen
+# and in the composites saved from them, as a layout viewer shows them.
+LAYER_BACKDROP = 0x000000FF
+
+
+def compose_layers(layers, spots, bounds, backdrop=0x00000000):
     """The visible layers alpha-blended bottom up into a pixbuf of the
     bounds (GdkPixbuf's composite: C code, exact at 100%), or None when
-    memory runs out.  Uncovered canvas stays transparent, so the view's
-    background shows there."""
+    memory runs out.  Uncovered canvas gets the backdrop (0xRRGGBBAA):
+    transparent by default, so the view's background shows there."""
     bx, by, bw, bh = bounds
     shown = [(layer, spot) for layer, spot in zip(layers, spots)
              if layer["visible"] and layer["opacity"] > 0]
@@ -1007,7 +1012,7 @@ def compose_layers(layers, spots, bounds):
                                     bw, bh)
         if dest is None:
             return None
-        dest.fill(0x00000000)
+        dest.fill(backdrop)
     for layer, (x, y) in shown:
         paint_layer(dest, layer["pixbuf"], x - bx, y - by, layer["opacity"])
     return dest
@@ -1068,7 +1073,7 @@ def save_merged(path, layers, entries, metadata, size, composite=None,
     if batch:
         composite = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8,
                                          *size)
-        composite.fill(0)
+        composite.fill(LAYER_BACKDROP)  # the viewer's Save Composite too
     with tempfile.TemporaryDirectory(prefix=".flateyes-",
                                      dir=os.path.dirname(path)) as tmp:
         main = os.path.join(tmp, "merged.png")
@@ -1362,6 +1367,7 @@ def export_composite(specs, out_path, ppu=None, unit=None, note=None,
                                                exc.message))
             return 1
         layers.append(Viewer.new_layer(spec["path"], pixbuf, index, spec))
+    image_legend = False
     if legend is not None:
         info = GdkPixbuf.Pixbuf.get_file_info(legend)
         if (info[0] if isinstance(info, tuple) else info) is None:
@@ -1371,17 +1377,23 @@ def export_composite(specs, out_path, ppu=None, unit=None, note=None,
                     APP, error[4:] if error.startswith("ERR ") else error))
                 return 2
         else:  # an image legend only ever overlays the window
+            image_legend = True
             sys.stderr.write("%s: an image legend is not part of the "
                              "composite: %s\n" % (APP, legend))
+    base = layers[0]["path"]
+    lines, _ = saved_metadata(base, metadata_paths(base))
+    meta = Viewer.parse_metadata(lines)
+    # floe2 planes linked by layers.json: the viewer's black backdrop
+    linked = not image_legend and layer_legend_rows(
+        base, legend_entries if legend_entries is not None
+        else meta["legend"])
     spots, bounds = layer_layout(layers)
-    composite = compose_layers(layers, spots, bounds)
+    composite = compose_layers(layers, spots, bounds,
+                               LAYER_BACKDROP if linked else 0x00000000)
     if composite is None:
         sys.stderr.write("%s: not enough memory to compose %dx%d pixels\n"
                          % ((APP,) + bounds[2:]))
         return 1
-    base = layers[0]["path"]
-    lines, _ = saved_metadata(base, metadata_paths(base))
-    meta = Viewer.parse_metadata(lines)
     # request fields beat the saved values, as when the viewer opens it
     cx, cy = layer_center(layers, spots, bounds)
     text_lines = Viewer.metadata_lines(
@@ -3411,7 +3423,8 @@ class Viewer(object):
                 old_x, old_y = self.layer_geom[1]
                 keep = (world[0] + old_x - spots[0][0],
                         world[1] + old_y - spots[0][1])
-        composite = compose_layers(self.layers, spots, bounds)
+        composite = compose_layers(self.layers, spots, bounds,
+                                   self.layer_backdrop())
         if composite is None:
             self.show_toast("Not enough memory to compose %dx%d pixels"
                             % bounds[2:])
@@ -3436,6 +3449,19 @@ class Viewer(object):
         self.update_diff()       # the compared pair may have moved
         self.update_title()
         self.sync_layer_panel()
+
+    def layer_backdrop(self):
+        """The fill under the composite (0xRRGGBBAA), on screen and so in
+        Ctrl+C and Save Composite.  floe2 layer planes - a capture opened
+        from its main PNG, a merge, or a comparison linked by layers.json
+        - are transparent outside their shapes and show on black, as a
+        layout viewer does (stable while comparison images are added or
+        removed); any other comparison stays transparent, so the view's
+        background shows.  export_composite and save_merged's batch mode
+        pick the same for --composite."""
+        if self.capture_layers or self.legend_row_by_path:
+            return LAYER_BACKDROP
+        return 0x00000000
 
     def refresh_layers(self):
         """Compose once the pending events are handled: a slider drag or
