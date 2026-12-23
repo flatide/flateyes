@@ -19,6 +19,7 @@ Usage:
 """
 
 import bisect
+import colorsys
 import errno
 import glob
 import hashlib
@@ -39,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.35.0"
+VERSION = "1.36.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -975,6 +976,13 @@ def layer_center(layers, spots, bounds):
             by + bh / 2.0 - spots[0][1] - base.get_height() / 2.0)
 
 
+def layer_image(layer):
+    """The pixels a layer shows: recolored ones when it was given a
+    color.  layer["pixbuf"] stays the file's own, for the diff."""
+    tinted = layer.get("tinted")
+    return layer["pixbuf"] if tinted is None else tinted
+
+
 def paint_layer(dest, src, dx=0, dy=0, opacity=100):
     src.composite(dest, dx, dy, src.get_width(), src.get_height(),
                   dx, dy, 1.0, 1.0, GdkPixbuf.InterpType.NEAREST,
@@ -996,7 +1004,7 @@ def compose_layers(layers, spots, bounds, backdrop=0x00000000):
              if layer["visible"] and layer["opacity"] > 0]
     dest = None
     if shown:
-        src, spot = shown[0][0]["pixbuf"], shown[0][1]
+        src, spot = layer_image(shown[0][0]), shown[0][1]
         if shown[0][0]["opacity"] >= 100 and not src.get_has_alpha() \
                 and spot == (bx, by) \
                 and (src.get_width(), src.get_height()) == (bw, bh):
@@ -1014,15 +1022,17 @@ def compose_layers(layers, spots, bounds, backdrop=0x00000000):
             return None
         dest.fill(backdrop)
     for layer, (x, y) in shown:
-        paint_layer(dest, layer["pixbuf"], x - bx, y - by, layer["opacity"])
+        paint_layer(dest, layer_image(layer), x - bx, y - by,
+                    layer["opacity"])
     return dest
 
 
 def write_view_plane(path, layer, size, origin):
     """Save the actual pixels held by the window, including edits to
-    position and opacity. capture_planes expects a single RGBA8 IDAT."""
+    position, opacity and color. capture_planes expects a single RGBA8
+    IDAT."""
     width, height = size
-    src = layer["pixbuf"]
+    src = layer_image(layer)
     dx, dy = (v - start for v, start in zip(layer["offset"], origin))
     if dx or dy or layer["opacity"] != 100 or \
             (src.get_width(), src.get_height()) != size:
@@ -1118,6 +1128,288 @@ def save_merged(path, layers, entries, metadata, size, composite=None,
             os.rename(folder, parts)
             raise
     return len(layers)
+
+
+# Layer color and emphasis (right-click on a linked legend entry).  Like
+# the diff below: no numpy, so whole planes go through bytes.translate,
+# slices and big integers (~50 ms per step for 16 megapixels).
+
+BRIGHT_LUMINANCE = 0.25   # relative; pure blue is 0.07, magenta 0.28
+_OPAQUE_ONLY = bytes([0] * 255 + [0xFF])           # 255 -> 0xFF, else 0
+_ANY_ALPHA = bytes([0] + [0xFF] * 255)             # nonzero -> 0xFF
+
+
+def split_rgb(color):
+    """"#RRGGBB" -> (r, g, b)."""
+    return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def brighter_color(color):
+    """The same hue made to stand out on black: full brightness and more
+    saturation, then as much white as a dark hue (blue, violet) needs to
+    reach BRIGHT_LUMINANCE."""
+    hue, sat, _ = colorsys.rgb_to_hsv(*[v / 255.0 for v in split_rgb(color)])
+    if sat > 0.1:            # leave the grays gray
+        sat = min(1.0, sat * 1.5)
+    rgb = colorsys.hsv_to_rgb(hue, sat, 1.0)
+    for step in range(21):
+        mixed = [v + (1 - v) * step / 20.0 for v in rgb]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+                  for v in mixed]
+        if 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2] \
+                >= BRIGHT_LUMINANCE:
+            break
+    return "#%02X%02X%02X" % tuple(int(round(v * 255)) for v in mixed)
+
+
+def recolor_pixbuf(src, old, new):
+    """An RGBA copy of a one-color plane with old turned into new.  The
+    alpha (so the shape and its fill pattern) stays; darker shades of
+    old (smoothed label edges) become the same shades of new."""
+    if not src.get_has_alpha():
+        src = src.add_alpha(False, 0, 0, 0)
+    width, height = src.get_width(), src.get_height()
+    data = bytearray(src.get_pixels())   # RGBA rows carry no padding
+    old, new = split_rgb(old), split_rgb(new)
+    channel = max(range(3), key=lambda i: old[i])
+    top = old[channel]
+    shade = bytes(data[channel::4])
+    if shade.count(0) == len(shade):
+        top = 0              # not painted in old at all: flat new
+    for i in range(3):
+        data[i::4] = shade.translate(bytes(
+            new[i] * min(v, top) // top if top else new[i]
+            for v in range(256)))
+    return GdkPixbuf.Pixbuf.new_from_bytes(
+        GLib.Bytes.new(bytes(data)), GdkPixbuf.Colorspace.RGB, True, 8,
+        width, height, width * 4)
+
+
+def emphasis_masks(layers, spots, bounds):
+    """[(color, opacity, px, mask)] of the emphasized layers, bottom
+    first.  mask has a byte per composite pixel: 0xFF where the layer is
+    actually seen, i.e. it paints there and no opaque pixel of the
+    layers above covers it."""
+    bx, by, bw, bh = bounds
+    shown = [(layer, (x - bx, y - by)) for layer, (x, y)
+             in zip(layers, spots) if layer["visible"] and layer["opacity"] > 0]
+    while shown and not shown[0][0].get("emphasis"):
+        del shown[0]         # nothing below the lowest one matters
+
+    def canvas():
+        buf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, bw, bh)
+        if buf is None:
+            raise MemoryError()
+        buf.fill(0)
+        return buf
+
+    masks = []
+    above = None             # all the layers above, for their alpha only
+    for index in range(len(shown) - 1, -1, -1):
+        layer, spot = shown[index]
+        image = layer_image(layer)
+        if layer.get("emphasis"):
+            own = image
+            if spot != (0, 0) or not image.get_has_alpha() or \
+                    (image.get_width(), image.get_height()) != (bw, bh):
+                own = canvas()
+                paint_layer(own, image, *spot)
+            mask = own.get_pixels()[3::4].translate(_ANY_ALPHA)
+            if above is not None:
+                cover = above.get_pixels()[3::4].translate(_OPAQUE_ONLY)
+                bits = int.from_bytes(mask, "little")
+                bits ^= bits & int.from_bytes(cover, "little")
+                mask = bits.to_bytes(len(mask), "little")
+            masks.append((layer["paint"], layer["opacity"],
+                          layer["emphasis"], mask))
+        if index:
+            if above is None:
+                above = canvas()
+            paint_layer(above, image, spot[0], spot[1], layer["opacity"])
+    return masks[::-1]
+
+
+def style_layer(layer, entry, color=None, emphasis=None):
+    """Give a floe2 layer another color ("#RRGGBB", "original" or
+    "brighter"; entry = its legend entry, for the color it has) and / or
+    an emphasis (0-3 screen px)."""
+    own = entry["color"]
+    if color is not None:
+        color = {"original": own, "brighter": brighter_color(own)}.get(
+            color, color)
+        if color.upper() == own.upper():
+            color = None
+        layer["tinted"] = None if color is None else recolor_pixbuf(
+            layer["pixbuf"], own, color)
+        layer["color"] = color
+    if emphasis is not None:
+        layer["emphasis"] = emphasis
+    layer["paint"] = layer.get("color") or own
+
+
+def recolored_entries(layers, rows, entries):
+    """The legend entries in the colors their layers show (rows: the
+    legend row of each layer, or None)."""
+    colors = dict((row, layer["color"]) for layer, row in zip(layers, rows)
+                  if row is not None and layer.get("color"))
+    return [dict(entry, color=colors[row]) if row in colors else entry
+            for row, entry in enumerate(entries or [])]
+
+
+def parse_layer_style(text):
+    """--layer-style N=COLOR|PX[,...] -> (N, color, emphasis), None for
+    what is not given.  Raises ValueError."""
+    number, _, value = text.partition("=")
+    if not number.strip().isdigit():
+        raise ValueError("expected N=COLOR, N=PX or N=COLOR,PX, N = the"
+                         " legend entry counted from the top; got: %s" % text)
+    color = emphasis = None
+    for part in value.split(","):
+        part = part.strip().lower()
+        px = part[:-2] if part.endswith("px") else part
+        if px.isdigit():
+            emphasis = int(px)
+            if emphasis > Viewer.EMPHASIS_MAX:
+                raise ValueError("emphasis is 0-%d px, got: %s"
+                                 % (Viewer.EMPHASIS_MAX, part))
+        elif part in ("original", "brighter"):
+            color = part
+        else:
+            color = dict(Viewer.LAYER_COLORS).get(part)
+            if color is None:
+                try:
+                    color = Viewer.option_color(part)
+                except ValueError:
+                    raise ValueError(
+                        "bad color: %s (use original, brighter, %s or"
+                        " #RRGGBB)" % (part, ", ".join(
+                            name for name, _ in Viewer.LAYER_COLORS)))
+    return int(number), color, emphasis
+
+
+def parse_layer_order(text):
+    """--layer-order N,N,... -> [N].  Raises ValueError."""
+    numbers = [part.strip() for part in text.split(",")]
+    if not all(number.isdigit() for number in numbers):
+        raise ValueError("expected N,N,... from the bottom up, N = the"
+                         " legend entry counted from the top; got: %s" % text)
+    return [int(number) for number in numbers]
+
+
+def apply_layer_options(layers, rows, entries, options):
+    """Style the layers of a capture as --layer-style says and return
+    them restacked as --layer-order says: the ones it names go on top,
+    the last named topmost, over the others in their own order.  A layer
+    goes by the number of its legend entry, 1 = the top one (rows = the
+    legend row of each layer).  Numbers past the legend are skipped: one
+    command line serves captures with different layers."""
+    numbered = dict((row + 1, index) for index, row in enumerate(rows)
+                    if row is not None)
+    for number, color, emphasis in options["styles"]:
+        if number in numbered:
+            style_layer(layers[numbered[number]], entries[number - 1],
+                        color, emphasis)
+    top = [numbered.pop(number) for number in options["order"]
+           if number in numbered]       # pop: named twice, it counts once
+    return [layer for index, layer in enumerate(layers) if index not in top] \
+        + [layers[index] for index in top]
+
+
+def pool_spans(size, shown, start, count, grow):
+    """The source pixels [a, b) behind each of count screen pixels from
+    start on, along one axis drawn size -> shown pixels long.  Reduced,
+    every source pixel belongs to the one screen pixel its middle falls
+    on, so none is lost; enlarged (in whole steps) as NEAREST draws it.
+    grow widens each dot by that many screen pixels."""
+    if shown >= size:
+        def edges(pos):
+            return pos * size // shown, pos * size // shown + 1
+    else:
+        def edges(pos):
+            return (-((shown - 2 * pos * size) // (2 * shown)),
+                    -((shown - 2 * (pos + 1) * size) // (2 * shown)))
+    before = grow // 2
+    return [(edges(max(pos - before, 0))[0],
+             edges(min(pos + grow - before, shown - 1))[1])
+            for pos in range(start, start + count)]
+
+
+def pool_rows(data, width, spans):
+    """The rows a..b-1 of data OR-ed into one, for each span (a, b)."""
+    out = []
+    for a, b in spans:
+        row = data[a * width:(a + 1) * width]
+        if b - a > 1:
+            bits = int.from_bytes(row, "little")
+            for y in range(a + 1, b):
+                bits |= int.from_bytes(data[y * width:(y + 1) * width],
+                                       "little")
+            row = bits.to_bytes(width, "little")
+        out.append(row)
+    return b"".join(out)
+
+
+def pool_mask(mask, size, shown, area, grow):
+    """The part area (x, y, w, h) of a 0/0xFF byte mask of size drawn at
+    shown pixels: a screen pixel is set when any mask pixel falls on it
+    (smoothing would average a lone dot into the black around it)."""
+    x, y, w, h = area
+    cols = pool_spans(size[0], shown[0], x, w, grow)
+    data = pool_rows(mask, size[0], pool_spans(size[1], shown[1], y, h, grow))
+    left, right = cols[0][0], cols[-1][1]
+    # the same over the columns: transpose, pool the rows, transpose back
+    data = b"".join([data[c::size[0]] for c in range(left, right)])
+    data = pool_rows(data, h, [(a - left, b - left) for a, b in cols])
+    return b"".join([data[row::h] for row in range(h)])
+
+
+def mask_pixbuf(mask, width, height, color):
+    """A 0/0xFF byte mask as solid pixels of color, clear elsewhere."""
+    data = bytearray(bytes(split_rgb(color) + (0,)) * (width * height))
+    data[3::4] = mask
+    return GdkPixbuf.Pixbuf.new_from_bytes(   # bytes: see diff_layers
+        GLib.Bytes.new(bytes(data)), GdkPixbuf.Colorspace.RGB, True, 8,
+        width, height, width * 4)
+
+
+def emphasis_marks(masks, size, shown, area):
+    """[(pixbuf, opacity)] to paint over the part area (x, y, w, h) of a
+    composite of size drawn at shown (w, h) pixels: the emphasized
+    layers' pixels (emphasis_masks), each at least that layer's 1-3
+    screen pixels large and in its full color.  Reduced to fit, a lone
+    pixel of a 4000 px image averages down to 1/25 of its brightness at
+    800 px; these put it back.  Empty where the pixels are that large
+    already (enlarged, or 1 px at 100%)."""
+    zoom = max(shown[0] // size[0], 1)   # whole steps above 100%
+    marks = []
+    for color, opacity, px, mask in masks:
+        if shown[0] >= size[0] and px <= zoom:
+            continue
+        bits = pool_mask(mask, size, shown, area, px - zoom)
+        marks.append((mask_pixbuf(bits, area[2], area[3], color), opacity))
+    return marks
+
+
+def stamp_emphasis(composite, masks, shown):
+    """The full-size composite with the emphasis as it looks at shown
+    (w, h) pixels, for a file: at 20% a dot kept at 1 screen px is 5x5
+    image pixels, so the file reduced alike looks like the screen.
+    Returns a copy, or composite itself without anything to add."""
+    size = (composite.get_width(), composite.get_height())
+    if shown[0] > size[0]:
+        return composite
+    marks = emphasis_marks(masks, size, shown, (0, 0) + tuple(shown))
+    if not marks:
+        return composite
+    composite = composite.copy()
+    if composite is None:
+        raise MemoryError()
+    for mark, opacity in marks:
+        mark.composite(composite, 0, 0, size[0], size[1], 0, 0,
+                       float(size[0]) / shown[0], float(size[1]) / shown[1],
+                       GdkPixbuf.InterpType.NEAREST,
+                       int(round(opacity * 255 / 100.0)))
+    return composite
 
 
 # Layer diff ("x"): which pixels of two layers differ where they sit now.
@@ -1335,13 +1627,16 @@ def diff_layers(pa, spot_a, pb, spot_b, tolerance=0):
 
 
 def export_composite(specs, out_path, ppu=None, unit=None, note=None,
-                     legend=None, legend_entries=None, annos=()):
+                     legend=None, legend_entries=None, annos=(),
+                     options=None):
     """-c ... --composite OUT: write the blend of the layers ({path,
     opacity, offset}, bottom first) as a PNG without opening a window -
     the picture Layers > Save Composite saves, with the same metadata:
     the base's saved annotations, PPU, note and text legend, this
     command's -p/-u/--note/-l/DRAW options over them, all moved to the
-    composite's own center.  Returns the exit code."""
+    composite's own center.  Merged captures also take options
+    (--layer-style/--layer-order), as the window shows them at 100%.
+    Returns the exit code."""
     if specs[0].get("merge"):
         try:
             parts, entries, base, size = merge_captures(specs)
@@ -1350,7 +1645,26 @@ def export_composite(specs, out_path, ppu=None, unit=None, note=None,
                 unit or base["unit"] or "um",
                 note.strip() if note and note.strip() else base["note"],
                 [], base["annos"] + list(annos))
-            count = save_merged(out_path, parts, entries, lines, size)
+            composite = None    # save_merged copies the planes as they are
+            if options and (options["styles"] or options["order"]):
+                parts = [Viewer.new_layer(
+                    part["path"], GdkPixbuf.Pixbuf.new_from_file(part["path"]),
+                    index, part) for index, part in enumerate(parts)]
+                parts = apply_layer_options(
+                    parts, [part["plane"]["legend_index"] for part in parts],
+                    entries, options)
+                entries = recolored_entries(
+                    parts, [part["plane"]["legend_index"] for part in parts],
+                    entries)
+                spots, bounds = layer_layout(parts)
+                composite = compose_layers(parts, spots, bounds,
+                                           LAYER_BACKDROP)
+                if composite is None:
+                    raise MemoryError("not enough memory")
+                composite = stamp_emphasis(
+                    composite, emphasis_masks(parts, spots, bounds), size)
+            count = save_merged(out_path, parts, entries, lines, size,
+                                composite)
         except (GLib.Error, OSError, ValueError, MemoryError) as exc:
             sys.stderr.write("%s: --merge-layers: %s\n" % (APP, exc))
             return 1
@@ -1467,6 +1781,9 @@ class Viewer(object):
                ("red", "#FF5040"), ("orange", "#FF9F1A"),
                ("green", "#3DDC55"), ("sky", "#35C5FF"),
                ("pink", "#FF4FD8"))
+    # Colors to give a floe2 layer: what stands out on LAYER_BACKDROP.
+    LAYER_COLORS = PALETTE[1:4] + (("yellow", "#FFE640"),) + PALETTE[4:]
+    EMPHASIS_MAX = 3             # screen px a layer's dots can be kept at
     DEFAULT_LINE = "#FF5040"     # red: visible on most captures
     DEFAULT_BG = "#000000"
     HELP_KEYS = (("+/-", "zoom"), ("0", "1:1"), ("f", "fit"),
@@ -1484,8 +1801,12 @@ class Viewer(object):
 
     def __init__(self, server_sock, first_path, first_legend=None,
                  ppu=None, unit=None, stack=False, levels=None,
-                 annos=None, note=None, legend_entries=None, layers=None):
+                 annos=None, note=None, legend_entries=None, layers=None,
+                 layer_options=None):
         self.server_sock = server_sock
+        # --layer-style/--layer-order: for every capture opened with its
+        # layers in this window (,/. too) until the next request
+        self.layer_options = layer_options
         self.path = None
         self.capture_pending = False  # a Ctrl+C grab is waiting to run
         self.pixbuf = None          # active level (already orientation-fixed)
@@ -1527,6 +1848,8 @@ class Viewer(object):
         self.layer_rows = []        # per layer: (check, name, scale, percent)
         self.legend_row_by_path = {}  # fixed for the comparison
         self.layer_by_legend_row = {}  # current indices after adds/removals
+        self.emphasis_masks = []       # of the composite (emphasis_masks())
+        self.legend_menu = None        # the last show_layer_menu
         # Diff ("x"): the base and the selected layer compared pixel by
         # pixel where they sit (diff_layers); the marks are an overlay.
         self.diff_mode = False
@@ -2101,13 +2424,15 @@ class Viewer(object):
 
     def open_request(self, path, legend=None, ppu=None, unit=None,
                      stack=False, levels=None, annos=None, note=None,
-                     legend_entries=None, layers=None):
+                     legend_entries=None, layers=None, layer_options=None):
         """An incoming open: folders switch to the thumbnail browser,
         anything else loads as an image/stack - or, given layers
         ([{path, opacity, offset}], path = the first), as a comparison."""
+        before, self.layer_options = self.layer_options, layer_options
         if not layers and levels is None and not stack \
                 and os.path.isdir(path):
             if annos or note or legend_entries:
+                self.layer_options = before
                 return "ERR annotations need an image, not a folder: %s" \
                     % path
             self.enter_browser(os.path.abspath(path))
@@ -2119,6 +2444,8 @@ class Viewer(object):
             self.apply_request_note(note)
             if self.browser_active:
                 self.leave_browser()
+        else:   # the window keeps what it shows, and its options
+            self.layer_options = before
         return result
 
     def load_layered(self, path, legend_path=None, ppu=None, unit=None,
@@ -3000,6 +3327,13 @@ class Viewer(object):
             self.show_toast("Not enough memory to draw %dx%d pixels"
                             % (w, h))
             return
+        marks = emphasis_marks(self.emphasis_masks, (img_w, img_h),
+                               self.rendered_size, want)
+        if marks:
+            if (rend_w, rend_h) == (img_w, img_h):
+                piece = piece.copy()     # never into the picture itself
+            for mark, opacity in marks:
+                paint_layer(piece, mark, opacity=opacity)
         self.tile = (self.pixbuf, self.rendered_size, want)
         self.canvas.move(self.image, x, y)
         self.image.set_from_pixbuf(piece)
@@ -3249,8 +3583,7 @@ class Viewer(object):
                              os.path.basename(level["path"])))
         elif self.layer_mode:  # the size that follows is the composite's
             layer = self.layers[self.layer_active]
-            parts.append("layer " + value % ("%d/%d" % (
-                self.layer_active + 1, len(self.layers)))
+            parts.append("layer " + value % self.active_layer_text()
                 + " " + GLib.markup_escape_text(
                     os.path.basename(layer["path"])))
             res = self.diff_result if self.diff_mode else None
@@ -3324,7 +3657,8 @@ class Viewer(object):
             self.animation = None
             self.levels[0]["pixbuf"] = self.pixbuf = still
             self.rendered_size = None
-        if not self.layer_mode:
+        opening = not self.layer_mode
+        if opening:
             self.capture_layers = (capture is not None or
                                    self.merge_base_legend is not None)
             if self.capture_layers:
@@ -3347,6 +3681,13 @@ class Viewer(object):
             if self.capture_layers and capture is None and "plane" not in spec:
                 layer["added"] = True
             self.layers.append(layer)
+        if opening and self.capture_layers and self.layer_options:
+            try:
+                self.layers = apply_layer_options(
+                    self.layers, self.layer_rows_in_legend(),
+                    self.legend_entries, self.layer_options)
+            except (GLib.Error, MemoryError):
+                self.show_toast("Not enough memory for --layer-style")
         self.layer_active = len(self.layers) - 1
         self.rebuild_layer_controls()
         self.compose_view()
@@ -3366,6 +3707,7 @@ class Viewer(object):
         self.layers = []
         self.legend_row_by_path = {}
         self.layer_by_legend_row = {}
+        self.emphasis_masks = []
         self.layer_active = 0
         self.layer_align = False
         self.layer_drag = None
@@ -3429,6 +3771,11 @@ class Viewer(object):
             self.show_toast("Not enough memory to compose %dx%d pixels"
                             % bounds[2:])
             return
+        try:
+            self.emphasis_masks = emphasis_masks(self.layers, spots, bounds)
+        except MemoryError:
+            self.emphasis_masks = []
+            self.show_toast("Not enough memory to emphasize a layer")
         level = self.levels[0]
         level["pixbuf"] = self.pixbuf = composite
         level["center"] = layer_center(self.layers, spots, bounds)
@@ -3498,13 +3845,32 @@ class Viewer(object):
         if not self.layer_syncing:  # set_active() in a sync toggles too
             action()
 
+    def layer_number(self, index):
+        """What a layer is called on screen: while the legend lists the
+        layers its entry's place from the top, as --layer-style,
+        --layer-order and the keys count, else its place from the bottom."""
+        if self.legend_lists_layers():
+            return self.layer_legend_row(self.layers[index]) + 1
+        return index + 1
+
+    def active_layer_text(self):
+        """The selected layer's number out of how many, like "3/4"."""
+        count = len(self.legend_entries if self.legend_lists_layers()
+                    else self.layers)
+        return "%d/%d" % (self.layer_number(self.layer_active), count)
+
+    def layer_legend_row(self, layer):
+        """The legend row a floe2 plane belongs to, None for other images."""
+        if "plane" in layer:
+            return layer["plane"]["legend_index"]
+        return self.legend_row_by_path.get(layer["path"])
+
     def rebuild_layer_controls(self):
         """Resolve stable file bindings to current layer numbers. A missing
         or repeated file needs the panel so every layer has its own switch."""
         self.layer_by_legend_row = {}
         for index, layer in enumerate(self.layers):
-            row = (layer["plane"]["legend_index"] if "plane" in layer
-                   else self.legend_row_by_path.get(layer["path"]))
+            row = self.layer_legend_row(layer)
             if row is None or row in self.layer_by_legend_row:
                 self.layer_by_legend_row.clear()
                 break
@@ -3681,15 +4047,20 @@ class Viewer(object):
             self.refresh_layers()
         self.sync_layer_panel()
 
+    def toggle_numbered_layer(self, number):
+        """Keys 1-9: one layer on/off, numbered as layer_number says."""
+        index = self.legend_entry_layer(number - 1) \
+            if self.legend_lists_layers() else number - 1
+        if index is None or index >= len(self.layers):
+            self.show_toast("there is no layer %d" % number)
+        else:
+            self.toggle_layer(index)
+
     def toggle_layer(self, index):
-        """Keys 1-9: one layer on/off (1 = the base at the bottom)."""
-        if index >= len(self.layers):
-            self.show_toast("there is no layer %d" % (index + 1))
-            return
         layer = self.layers[index]
         self.set_layer_visible(index, not layer["visible"])
         self.show_toast("layer %d %s: %s" % (
-            index + 1, "on" if layer["visible"] else "off",
+            self.layer_number(index), "on" if layer["visible"] else "off",
             os.path.basename(layer["path"])))
 
     def set_layer_opacity(self, index, opacity, select=False):
@@ -3712,15 +4083,16 @@ class Viewer(object):
             target = max(0, (current + 9) // 10 * 10 - 10)
         self.set_layer_opacity(self.layer_active, target)
         self.show_toast("layer %d opacity %d%%%s"
-                        % (self.layer_active + 1, target,
+                        % (self.layer_number(self.layer_active), target,
                            self.layer_hidden_note(self.layer_active)))
 
     def layer_hidden_note(self, index):
         """Toast suffix for a change made to a layer that is off."""
         if self.layers[index]["visible"]:
             return ""
-        return "  (hidden)" if index >= 9 \
-            else "  (hidden: %d shows it)" % (index + 1)
+        number = self.layer_number(index)
+        return "  (hidden)" if number > 9 \
+            else "  (hidden: %d shows it)" % number
 
     def move_layer_to(self, index, offset):
         layer = self.layers[index]
@@ -3743,7 +4115,7 @@ class Viewer(object):
         self.move_layer_to(index, (ox + dx * step, oy + dy * step))
         if not self.layer_align:
             self.show_toast("layer %d %s%s" % (
-                index + 1, self.layer_offset_text(),
+                self.layer_number(index), self.layer_offset_text(),
                 self.layer_hidden_note(index)))
 
     def center_layer(self):
@@ -3751,7 +4123,8 @@ class Viewer(object):
         if not self.layer_mode:
             return
         self.move_layer_to(self.layer_active, (0, 0))
-        self.show_toast("layer %d centered" % (self.layer_active + 1))
+        self.show_toast("layer %d centered"
+                        % self.layer_number(self.layer_active))
 
     def remove_layer(self):
         """Take the selected layer out (the base stays: its annotations
@@ -3759,9 +4132,10 @@ class Viewer(object):
         if not self.layer_mode:
             return
         index = self.layer_active
+        number = self.layer_number(index)
         if index == 0:
-            self.show_toast("layer 1 is the base: open another image to"
-                            " replace it")
+            self.show_toast("layer %d is the base: open another image to"
+                            " replace it" % number)
             return
         if self.capture_layers and len(self.layers) == 2 and self.diff_mode:
             # Diff updates the legend. Stop it while both bindings are live.
@@ -3775,7 +4149,7 @@ class Viewer(object):
             self.compose_view()
             self.update_mode_toast()
         self.show_toast("layer %d removed: %s"
-                        % (index + 1, os.path.basename(layer["path"])))
+                        % (number, os.path.basename(layer["path"])))
 
     def set_layer_align(self, active):
         """"a": the left button drags the selected layer instead of
@@ -3860,7 +4234,10 @@ class Viewer(object):
             self.diff_result = None     # the old mask goes first
             result = diff_layers(a["pixbuf"], spots[pair[0]], b["pixbuf"],
                                  spots[pair[1]], self.diff_tolerance)
-            result["key"], result["pair"] = key, pair
+            result["key"] = key
+            # as shown now: a compared layer may be removed before the
+            # readout is written again
+            result["pair"] = tuple(map(self.layer_number, pair))
             self.diff_result = result
             self.diff_index = -1
             self.diff_drawn = None
@@ -3890,7 +4267,7 @@ class Viewer(object):
         res = self.diff_result
         if res is None:
             return ""
-        head = "%d vs %d: " % (res["pair"][0] + 1, res["pair"][1] + 1)
+        head = "%d vs %d: " % res["pair"]
         if res["overlap"] is None:
             return head + "no overlap"
         if not res["count"]:
@@ -4169,22 +4546,31 @@ class Viewer(object):
 
     def save_composite_as(self):
         """Layers > Save Composite: the blend of the visible layers at
-        full resolution as a PNG.  The base's annotations, PPU, note and
-        legend go into it as metadata, moved to the composite's own
-        center, so flateyes opens it with them in place."""
+        full resolution as a PNG, layer colors and emphasis as shown.
+        The base's annotations, PPU, note and legend go into it as
+        metadata, moved to the composite's own center, so flateyes opens
+        it with them in place."""
         if not self.layer_mode:
             return
         self.flush_layers()
         cx, cy = self.levels[0]["center"]
         stem = os.path.splitext(os.path.basename(self.path or "layers"))[0]
+        entries = self.shown_legend_entries()
         merge = None
         if "plane" in self.layers[0]:
             _, bounds = layer_layout(self.layers)
             merge = ([layer.copy() for layer in self.layers],
-                     self.legend_entries, bounds[:2])
-        self.ask_save_png("Save Composite", stem + "_composite.png",
-                          self.pixbuf,
-                          self.serialize_annotations(shift=(-cx, -cy)), merge)
+                     entries, bounds[:2])
+        try:
+            pixbuf = stamp_emphasis(self.pixbuf, self.emphasis_masks,
+                                    self.rendered_size)
+        except MemoryError:
+            self.show_toast("Not enough memory to save the emphasis")
+            return
+        self.ask_save_png("Save Composite", stem + "_composite.png", pixbuf,
+                          self.metadata_lines(self.ppu, self.unit, self.note,
+                                              entries, self.annotations,
+                                              shift=(-cx, -cy)), merge)
 
     # -- legend overlay ------------------------------------------------------
 
@@ -4256,31 +4642,42 @@ class Viewer(object):
             and not self.legend_lists_layers()
 
     def sync_legend_layers(self):
-        """Dim hidden and removed layers. Only live rows have a tooltip
-        with the current layer number and shortcut."""
+        """Dim hidden and removed layers, show a changed color in the
+        swatch and an emphasized layer's name in yellow. Only live rows
+        have a tooltip with the layer number and shortcut."""
         listing = self.legend_lists_layers()
+        # also while a comparison image keeps it from switching layers
+        colors = dict((self.layer_legend_row(layer), layer["color"])
+                      for layer in self.layers if layer.get("color"))
         for row, (swatch, label, pixbuf, entry) in \
                 enumerate(self.legend_items):
             index = self.legend_entry_layer(row)
             layer = self.layers[index] if index is not None else None
             dim = listing and (layer is None or not layer["visible"])
-            if getattr(swatch, "legend_dim", False) != dim:
+            color = colors.get(row)
+            if getattr(swatch, "legend_dim", False) != dim \
+                    or getattr(swatch, "legend_color", None) != color:
                 swatch.legend_dim = dim
+                swatch.legend_color = color
+                if color is not None:
+                    pixbuf = self.legend_swatch(dict(entry, color=color))
                 swatch.set_from_pixbuf(self.faded_pixbuf(pixbuf)
                                        if dim else pixbuf)
             label.set_markup(
                 '<span foreground="%s" size="small">%s</span>'
-                % ("#8c8c8c" if dim else "#f0f0f0",
-                   GLib.markup_escape_text(entry["label"])))
+                % ("#8c8c8c" if dim else "#ffe640"
+                   if layer is not None and layer.get("emphasis")
+                   else "#f0f0f0", GLib.markup_escape_text(entry["label"])))
             tip = None
             if layer is not None:
                 filename = os.path.basename(layer["path"])
                 if self.merge_base_legend is not None:
                     parent = os.path.basename(os.path.dirname(layer["path"]))
                     filename = os.path.join(parent, filename)
-                tip = "layer %d: %s\nclick: show / hide%s" % (
-                    index + 1, filename,
-                    "  (key %d)" % (index + 1) if index < 9 else "")
+                tip = "layer %d: %s\nclick: show / hide%s" \
+                      "\nright-click: color, emphasis" % (
+                    row + 1, filename,
+                    "  (key %d)" % (row + 1) if row < 9 else "")
             for box in self.legend_cells[row]:
                 if box.get_tooltip_text() != tip:
                     box.set_tooltip_text(tip)
@@ -4303,13 +4700,109 @@ class Viewer(object):
         return self.layer_by_legend_row.get(index)
 
     def on_legend_entry_press(self, widget, event, index):
-        if event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS:
+        if event.button not in (1, 3) \
+                or event.type != Gdk.EventType.BUTTON_PRESS:
             return False
         layer = self.legend_entry_layer(index)
         if layer is None:
             return False
-        self.toggle_layer(layer)
+        if event.button == 3:
+            self.show_layer_menu(index, event)
+        else:
+            self.toggle_layer(layer)
         return True
+
+    def layer_rows_in_legend(self):
+        return [self.layer_legend_row(layer) for layer in self.layers]
+
+    def shown_legend_entries(self):
+        """The legend as displayed, for Save Composite.  Ctrl+S keeps
+        self.legend_entries: the capture's own colors."""
+        return recolored_entries(self.layers, self.layer_rows_in_legend(),
+                                 self.legend_entries)
+
+    def show_layer_menu(self, row, event):
+        """Right-click on a legend entry: its layer's color and emphasis."""
+        layer = self.layers[self.legend_entry_layer(row)]
+        entry = self.legend_entries[row]
+        own = entry["color"]
+        if self.legend_menu is not None:
+            self.legend_menu.destroy()
+        self.legend_menu = menu = Gtk.Menu()   # alive while it is up
+
+        def add(text, chosen, action, color=None):
+            item = Gtk.CheckMenuItem()
+            item.set_draw_as_radio(True)
+            item.set_active(chosen)
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            if color is not None:
+                box.pack_start(Gtk.Image.new_from_pixbuf(
+                    self.color_swatch(color)), False, False, 0)
+            box.pack_start(Gtk.Label(label=text), False, False, 0)
+            item.add(box)
+            item.connect("activate", lambda *a: action())
+            menu.append(item)
+
+        colors = [("original color", own)]
+        if brighter_color(own) != own.upper():
+            colors.append(("brighter", brighter_color(own)))
+        colors.extend(self.LAYER_COLORS)
+        now = layer.get("color") or own
+        for name, color in colors:
+            add(name, color == now, lambda color=color:
+                self.set_layer_look(row, color=color), color)
+            if color == now:
+                now = None           # one radio mark, should two agree
+        menu.append(Gtk.SeparatorMenuItem())
+        for px in range(self.EMPHASIS_MAX + 1):
+            add("keep dots at least %d px on screen" % px if px
+                else "no emphasis", px == layer.get("emphasis", 0),
+                lambda px=px: self.set_layer_look(row, emphasis=px))
+        menu.append(Gtk.SeparatorMenuItem())
+        item = Gtk.MenuItem(label="Reset All Layers")
+        item.set_sensitive(any(other.get("color") or other.get("emphasis")
+                               for other in self.layers))
+        item.connect("activate", lambda *a: self.reset_layer_looks())
+        menu.append(item)
+        menu.show_all()
+        menu.attach_to_widget(self.legend_frame, None)
+        if hasattr(menu, "popup_at_pointer"):    # GTK 3.22+
+            menu.popup_at_pointer(event)
+        else:
+            menu.popup(None, None, None, None, event.button, event.time)
+
+    def set_layer_look(self, row, color=None, emphasis=None):
+        """Show the layer of a legend row in another color and / or keep
+        its dots visible when zoomed out.  For this viewing only: nothing
+        is written into the capture."""
+        index = self.legend_entry_layer(row)
+        if index is None:
+            return
+        layer, entry = self.layers[index], self.legend_entries[row]
+        try:
+            style_layer(layer, entry, color, emphasis)
+        except (GLib.Error, MemoryError):
+            self.show_toast("Not enough memory to recolor the layer")
+            return
+        if color is not None:
+            text = "color " + layer["color"] if layer["color"] \
+                else "original color"
+        else:
+            text = "dots at least %d px on screen" % emphasis if emphasis \
+                else "no emphasis"
+        self.refresh_layers()
+        self.sync_legend_layers()
+        self.show_toast("layer %d %s: %s%s" % (
+            row + 1, text, entry["label"], self.layer_hidden_note(index)))
+
+    def reset_layer_looks(self):
+        """Every layer back to its own color, without emphasis."""
+        for layer in self.layers:
+            for key in ("color", "tinted", "emphasis", "paint"):
+                layer.pop(key, None)
+        self.refresh_layers()
+        self.sync_legend_layers()
+        self.show_toast("layer colors and emphasis reset")
 
     def on_legend_entry_enter(self, widget, event, index):
         # a hand over the entries that act as layer switches
@@ -4768,7 +5261,7 @@ class Viewer(object):
             text = self.draw_mode_desc() + "  (Esc ends)"
         elif self.layer_align:
             text = ("move layer %d, %s  (drag or arrows, Shift: 10 px;"
-                    " Esc ends)" % (self.layer_active + 1,
+                    " Esc ends)" % (self.layer_number(self.layer_active),
                                     self.layer_offset_text()))
         else:
             text = None
@@ -8362,7 +8855,10 @@ class Viewer(object):
                        " Ctrl+click several, then c)"),
             ("l", "layer panel on / off  (a linked floe2 legend replaces it)"),
             ("click legend", "show / hide the linked floe2 layer"),
-            ("1 - 9", "layer on / off  (1 = the base at the bottom)"),
+            ("right-click legend", "its color, and emphasis: dots that stay"
+                                   " visible zoomed out"),
+            ("1 - 9", "layer on / off  (1 = the base at the bottom, or the"
+                      " top entry of a linked legend)"),
             ("[ / ]", "select the layer below / above"),
             ("{ / }", "opacity of the selected layer -/+ 10%"),
             ("arrows,  Shift+arrows", "move the selected layer by 1 / 10"
@@ -8883,7 +9379,7 @@ class Viewer(object):
         elif self.layer_mode and len(key) in (1, 4) \
                 and key[-1] in "123456789" \
                 and (len(key) == 1 or key.startswith("KP_")):
-            self.toggle_layer(int(key[-1]) - 1)   # 1-9, keypad too
+            self.toggle_numbered_layer(int(key[-1]))   # keypad too
         elif key in ("braceleft", "braceright"):
             if self.layer_mode:
                 self.step_layer_opacity(1 if key == "braceright" else -1)
@@ -8944,8 +9440,8 @@ class Viewer(object):
             elif self.layer_mode:  # the layer above / below
                 self.select_layer(self.layer_active + step)
                 layer = self.layers[self.layer_active]
-                self.show_toast("layer %d/%d: %s%s" % (
-                    self.layer_active + 1, len(self.layers),
+                self.show_toast("layer %s: %s%s" % (
+                    self.active_layer_text(),
                     os.path.basename(layer["path"]),
                     "" if layer["visible"] else "  (hidden)"))
         elif key in ("h", "H"):  # emphasize the drawn shapes
@@ -9343,6 +9839,7 @@ class Viewer(object):
             inline = []   # ppu=/center= after a level= bind to that level
             layers = []   # layer= compares bitmaps, capture= expands planes
             annos = []    # annotations to draw once the image is open
+            options = {"styles": [], "order": []}
             bad = None
             for field in fields[1:]:
                 key, _, value = field.partition("=")
@@ -9408,6 +9905,14 @@ class Viewer(object):
                         bad = "ERR bad offset: %s" % value
                     else:
                         layers[-1]["offset"] = (x, y)
+                elif key in ("layerstyle", "layerorder"):
+                    try:
+                        if key == "layerstyle":
+                            options["styles"].append(parse_layer_style(value))
+                        else:
+                            options["order"] = parse_layer_order(value)
+                    except ValueError as exc:
+                        bad = "ERR %s" % exc
                 elif key == "stack":
                     stack = value not in ("", "0")
                 elif key == "note":
@@ -9431,7 +9936,8 @@ class Viewer(object):
                 reply = self.open_request(layers[0]["path"], legend, ppu,
                                           unit, annos=annos, note=note,
                                           legend_entries=legend_entries,
-                                          layers=layers)
+                                          layers=layers,
+                                          layer_options=options)
             elif inline:
                 reply = self.open_request(inline[0]["path"], legend, None,
                                           unit, True, inline, annos, note,
@@ -9439,7 +9945,8 @@ class Viewer(object):
             elif path:
                 reply = self.open_request(path, legend, ppu, unit, stack,
                                           annos=annos, note=note,
-                                          legend_entries=legend_entries)
+                                          legend_entries=legend_entries,
+                                          layer_options=options)
             else:
                 reply = "ERR empty request"
             try:
@@ -9536,6 +10043,26 @@ def usage(stream):
         "                            --bbox and --px. With --composite,\n"
         "                            give a new name for the PNG and its\n"
         "                            .layers folder (no window needed)\n"
+        "  --layer-style N=COLOR|PX[,...]\n"
+        "                            for a floe2 --layer-pngs capture (the\n"
+        "                            main PNG with its .layers folder and\n"
+        "                            legend; ignored for anything else):\n"
+        "                            color and emphasis of the layer at the\n"
+        "                            N-th legend entry, counted 1, 2, 3 ...\n"
+        "                            from the top.  COLOR: original,\n"
+        "                            brighter, white, red, orange, yellow,\n"
+        "                            green, sky, pink or #RRGGBB.  PX: 1-3\n"
+        "                            keeps every dot at least that large on\n"
+        "                            screen when zoomed out, 0 does not.\n"
+        "                            May be repeated:\n"
+        "                              --layer-style 3=brighter,2\n"
+        "  --layer-order N,N,...     restack such a capture: the layers of\n"
+        "                            these legend entries go on top, the\n"
+        "                            last one topmost, over the others in\n"
+        "                            their own order.  Both options skip\n"
+        "                            numbers the legend does not have, work\n"
+        "                            with --merge-layers too, and stay for\n"
+        "                            the captures browsed with ,/.\n"
         "  --composite OUT.png       with -c: write the blend of the layers\n"
         "                            to OUT.png and exit, no window (no X\n"
         "                            display needed) - what Layers > Save\n"
@@ -9675,7 +10202,8 @@ def usage(stream):
 
 def parse_args(args):
     """Returns (path, legend, ppu, unit, is_stack, levels, annos, note,
-    legend_entries, multi, layers, composite) or an exit code.
+    legend_entries, layer_options, multi, layers, composite) or an exit
+    code.
 
     path is None when inline levels are given; is_stack marks a manifest.
     layers (-c) lists {path, opacity, offset} bottom first, path = the
@@ -9688,6 +10216,8 @@ def parse_args(args):
     annos = []
     paths = []
     specs = []    # per positional image: --opacity/--offset bind to it
+    # --layer-style/--layer-order, parsed and as text for a forward
+    options = {"styles": [], "order": [], "text": []}
     i = 0
     while i < len(args):
         arg = args[i]
@@ -9705,7 +10235,8 @@ def parse_args(args):
                      "-s", "--stack", "--level", "--center",
                      "--box", "--ellipse", "--line", "--path", "--polygon",
                      "--ruler", "--text", "--note", "--json",
-                     "--opacity", "--offset", "--composite"):
+                     "--opacity", "--offset", "--composite",
+                     "--layer-style", "--layer-order"):
             i += 1
             if i == len(args):
                 sys.stderr.write("%s: %s requires an argument\n" % (APP, arg))
@@ -9716,7 +10247,8 @@ def parse_args(args):
                              "--ellipse=", "--line=", "--path=",
                              "--polygon=", "--ruler=", "--text=",
                              "--note=", "--json=", "--opacity=",
-                             "--offset=", "--composite=")):
+                             "--offset=", "--composite=",
+                             "--layer-style=", "--layer-order=")):
             arg, took_value = arg.split("=", 1)
         elif arg.startswith("-") and arg != "-":
             sys.stderr.write("%s: unknown option: %s\n" % (APP, arg))
@@ -9747,6 +10279,18 @@ def parse_args(args):
                                      "pixels, got: %s\n" % (APP, took_value))
                     return 2
                 specs[-1]["offset"] = (x, y)
+            elif arg in ("--layer-style", "--layer-order"):
+                try:
+                    if arg == "--layer-style":
+                        options["styles"].append(
+                            parse_layer_style(took_value))
+                        options["text"].append(("layerstyle", took_value))
+                    else:
+                        options["order"] = parse_layer_order(took_value)
+                        options["text"].append(("layerorder", took_value))
+                except ValueError as exc:
+                    sys.stderr.write("%s: %s: %s\n" % (APP, arg, exc))
+                    return 2
             elif arg == "--composite":
                 if not took_value.lower().endswith(".png"):
                     sys.stderr.write("%s: --composite writes a PNG: give a "
@@ -9853,7 +10397,7 @@ def parse_args(args):
             sys.stderr.write("%s: -c needs two or more images\n" % APP)
             return 2
         return (paths[0], legend, ppu, unit, False, None, annos, note,
-                json_legend, multi, specs, composite)
+                json_legend, options, multi, specs, composite)
     if composite is not None or any(
             spec["opacity"] is not None or spec["offset"] is not None
             for spec in specs):
@@ -9878,12 +10422,12 @@ def parse_args(args):
                                  % (APP, meta["path"]))
                 return 2
         return (None, legend, None, unit, False, levels, annos, note,
-                json_legend, multi, None, None)
+                json_legend, options, multi, None, None)
     if stack_file is not None:
         return (stack_file, legend, ppu, unit, True, None, annos, note,
-                json_legend, multi, None, None)
+                json_legend, options, multi, None, None)
     return (paths[0], legend, ppu, unit, False, None, annos, note,
-            json_legend, multi, None, None)
+            json_legend, options, multi, None, None)
 
 
 def main(argv):
@@ -9891,7 +10435,7 @@ def main(argv):
     if isinstance(parsed, int):
         return parsed
     path, legend, ppu, unit, stack, levels, annos, note, legend_entries, \
-        multi, layers, composite = parsed
+        layer_options, multi, layers, composite = parsed
 
     if layers is not None:
         for spec in layers:
@@ -9938,7 +10482,7 @@ def main(argv):
                 return 2
         import_pixbuf()
         return export_composite(layers, composite, ppu, unit, note, legend,
-                                legend_entries, annos)
+                                legend_entries, annos, layer_options)
 
     display = os.environ.get("DISPLAY")
     if not display:
@@ -9978,6 +10522,8 @@ def main(argv):
                     fields.append("opacity=%d" % spec["opacity"])
                 if spec["offset"] is not None:
                     fields.append("offset=%d,%d" % spec["offset"])
+        fields.extend("%s=%s" % (key, " ".join(text.split()))
+                      for key, text in layer_options["text"])
         # annotations travel as the same key=value lines Ctrl+S would write
         fields.extend(Viewer.serialize_anno(anno) for anno in annos)
         if note is not None:
@@ -10009,7 +10555,7 @@ def main(argv):
     import_gtk()
     Viewer(server, path if levels is None else levels[0]["path"],
            legend, ppu, unit, stack, levels, annos, note, legend_entries,
-           layers)
+           layers, layer_options)
     Gtk.main()
     return 0
 

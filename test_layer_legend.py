@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import random
 import struct
 import tempfile
 from types import SimpleNamespace
@@ -36,11 +37,11 @@ class LayerLegendTest(unittest.TestCase):
         self.manifest.write_text(json.dumps(doc))
         return doc
 
-    def compare(self):
+    def compare(self, options=None):
         # Keep the actual attachment, removal, click and legend sync paths.
         view = object.__new__(fe.Viewer)
         view.stack_mode = view.layer_mode = False
-        view.merge_base_legend = None
+        view.merge_base_legend, view.layer_options = None, options
         view.path = str(self.folder / "A.png")
         view.pixbuf = Mock()
         view.levels = [{"pixbuf": view.pixbuf}]
@@ -88,9 +89,217 @@ class LayerLegendTest(unittest.TestCase):
         self.assertFalse(view.layers[1]["visible"])
         for cell in view.legend_cells[2]:
             cell.set_tooltip_text.assert_called_with(
-                "layer 2: C.png\nclick: show / hide  (key 2)")
+                "layer 3: C.png\nclick: show / hide  (key 3)"
+                "\nright-click: color, emphasis")
         view.attach_layers([({"path": str(self.folder / "B.png")}, Mock())])
         self.assertEqual([view.legend_entry_layer(i) for i in range(3)], [0, 2, 1])
+
+    def test_reduction_keeps_every_pixel_of_an_emphasized_layer(self):
+        rng = random.Random(3)
+        for size, shown in (((41, 30), (9, 7)), ((40, 40), (8, 8)),
+                            ((30, 20), (30, 20)), ((10, 8), (30, 24))):
+            for grow in (0, 1, 2):
+                dots = {(rng.randrange(size[0]), rng.randrange(size[1]))
+                        for _ in range(4)}
+                mask = bytearray(size[0] * size[1])
+                want = set()
+                for x, y in dots:
+                    mask[y * size[0] + x] = 0xFF
+                    # the screen pixels a dot takes: those its middle falls
+                    # on (its whole square when enlarged), then grown
+                    spots = []
+                    for at, src, dst in zip((x, y), size, shown):
+                        own = [(2 * at + 1) * dst // (2 * src)] if dst < src \
+                            else range(at * dst // src, (at + 1) * dst // src)
+                        spots.append({p + g for p in own for g in
+                                      range(grow // 2 - grow, grow // 2 + 1)
+                                      if 0 <= p + g < dst})
+                    want |= {(i, j) for i in spots[0] for j in spots[1]}
+                with self.subTest(size=size, shown=shown, grow=grow):
+                    whole = fe.pool_mask(bytes(mask), size, shown,
+                                         (0, 0) + shown, grow)
+                    self.assertEqual({(i % shown[0], i // shown[0]) for i, v
+                                      in enumerate(whole) if v}, want)
+                    # a tile is the same pixels cut out
+                    part = fe.pool_mask(bytes(mask), size, shown,
+                                        (2, 1, 5, 4), grow)
+                    self.assertEqual(part, b"".join(
+                        whole[y * shown[0] + 2:y * shown[0] + 7]
+                        for y in range(1, 5)))
+
+    def test_recolor_and_emphasis_leave_the_file_and_the_cover_alone(self):
+        try:
+            import gi
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf, GLib
+        except (ImportError, ValueError):
+            self.skipTest("GdkPixbuf unavailable")
+
+        def plane(*pixels):
+            data = b"".join(bytes(p) for p in pixels)
+            return GdkPixbuf.Pixbuf.new_from_bytes(
+                GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, True, 8,
+                len(pixels), 1, len(data))
+
+        clear, own, shade = (0, 0, 0, 0), (128, 0, 128, 255), (64, 0, 64, 255)
+        with patch.multiple(fe, GdkPixbuf=GdkPixbuf, GLib=GLib):
+            low = plane(own, shade, clear, own)
+            tinted = fe.recolor_pixbuf(low, "#800080", "#FF4FD8")
+            self.assertEqual(tinted.get_pixels(), bytes(
+                (255, 79, 216, 255) + (127, 39, 108, 255) + clear
+                + (255, 79, 216, 255)))
+            self.assertEqual(low.get_pixels()[:4], bytes(own))
+            layers = [{"pixbuf": low, "tinted": tinted, "visible": True,
+                       "opacity": 100, "offset": (0, 0), "emphasis": 2,
+                       "paint": "#FF4FD8"},
+                      {"pixbuf": plane((0, 200, 0, 255), clear, clear, clear),
+                       "visible": True, "opacity": 100, "offset": (0, 0)}]
+
+            def masks():
+                return fe.emphasis_masks(layers, *fe.layer_layout(layers))
+            self.assertEqual(masks(), [("#FF4FD8", 100, 2, b"\0\xff\0\xff")])
+            layers[1]["offset"] = (1, 0)      # the canvas grows to 5 px
+            self.assertEqual(masks()[0][3], b"\xff\0\0\xff\0")
+            layers[1]["opacity"] = 50         # see-through covers nothing
+            self.assertEqual(masks()[0][3], b"\xff\xff\0\xff\0")
+            layers[0]["visible"] = False
+            self.assertEqual(masks(), [])
+        self.assertEqual(fe.brighter_color("#800080"), "#FF00FF")
+        self.assertEqual(fe.brighter_color("#808080"), "#FFFFFF")
+
+    def test_layer_options_count_the_legend_from_the_top(self):
+        entries, _ = fe.parse_legend_text("\n".join(self.lines), "test")
+        # A deck title is the first entry, whatever its plane covers.
+        layers = [{"path": name} for name in ("low", "high", "title", "other")]
+        rows = [1, 2, 0, None]
+        for order, want in (("1,2,3", "other title low high"),
+                            ("2", "high title other low"),
+                            ("3, 2", "title other high low"),
+                            ("9,0,2,4,2", "high title other low"),
+                            ("4", "low high title other")):
+            with self.subTest(order=order):
+                got = fe.apply_layer_options(layers, rows, entries, {
+                    "styles": [], "order": fe.parse_layer_order(order)})
+                self.assertEqual([layer["path"] for layer in got], want.split())
+        with patch.object(fe, "style_layer") as style:
+            fe.apply_layer_options(layers, rows, entries, {"order": [], "styles": [
+                fe.parse_layer_style(text) for text in ("1=brighter,2", "4=red", "0=3")]})
+        style.assert_called_once_with(layers[2], entries[0], "brighter", 2)
+
+    def test_layer_option_syntax(self):
+        for text, want in (("3=2", (3, None, 2)), ("12=Brighter,3px", (12, "brighter", 3)),
+                           (" 1 = #a1B2c3", (1, "#a1b2c3", None)),
+                           ("1=Yellow,0", (1, "#FFE640", 0))):
+            self.assertEqual(fe.parse_layer_style(text), want)
+        for bad in ("3", "=2", "3=", "3=4", "3=mauve", "3=red,", "40/0=red",
+                    "VIA1=red", "-1=red", "1,2=red"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fe.parse_layer_style(bad)
+        for bad in ("", " , ", "1,", "40/0", "VIA1", "-1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fe.parse_layer_order(bad)
+        with patch("sys.stderr"):
+            for option, bad in (("--layer-style", "1=9"), ("--layer-order", "40/0")):
+                self.assertEqual(fe.parse_args(["x.png", option, bad]), 2)
+
+    def test_options_restack_a_capture_and_its_numbers_stay_the_legends(self):
+        main, _, _ = self.make_capture()    # entry 1 is the top plane, 3/0
+        options = {"styles": [], "order": [2, 9]}
+        view = self.open_main(main, options)
+        self.assertEqual([fe.os.path.basename(layer["path"]) for layer in view.layers],
+                         ["000001-s0-3_0.png", "000002-s0-1_0.png"])
+        self.assertEqual([view.layer_number(i) for i in (0, 1)], [1, 2])
+        self.assertEqual(view.active_layer_text(), "2/2")
+        plain = self.open_main(main)
+        self.assertEqual([plain.layer_number(i) for i in (0, 1)], [2, 1])
+        for opened in (view, plain):
+            for number, name in ((1, "3_0"), (2, "1_0")):
+                opened.toggle_numbered_layer(number)
+                self.assertEqual([layer["path"][-7:-4] for layer in opened.layers
+                                  if not layer["visible"]], [name])
+                self.assertIn("layer %d off" % number,
+                              opened.show_toast.call_args[0][0])
+                opened.toggle_numbered_layer(number)
+            opened.toggle_numbered_layer(3)
+            opened.show_toast.assert_called_with("there is no layer 3")
+        # The same planes as an explicit comparison (view.sh) keep the
+        # order given there.
+        self.export()
+        names = [layer["path"][-5:] for layer in self.compare(options).layers]
+        self.assertEqual(names, ["A.png", "B.png", "C.png"])
+
+    def test_diff_readout_outlives_a_removed_layer(self):
+        self.export((0, 2, 1))              # C, the top plane, is entry 1
+        view = self.compare()
+        view.diff_mode, view.diff_result, view.diff_tolerance = True, None, 0
+        view.update_diff_overlay = Mock()
+        with patch.object(fe, "layer_layout", return_value=([(0, 0)] * 3, None)), \
+                patch.object(fe, "diff_layers", return_value={"overlap": None}):
+            view.update_diff()
+        view.remove_layer()
+        self.assertEqual(view.diff_readout(), "2 vs 1: no overlap")
+
+    def test_forwarded_layer_options(self):
+        main, _, _ = self.make_capture()
+        with patch.dict(fe.os.environ, DISPLAY=":1"), \
+                patch.object(fe, "try_forward", return_value=0) as forward:
+            self.assertEqual(fe.main(["flateyes", str(main), "--layer-style", "3=red,\t2",
+                                      "--layer-order=1, 3", "--layer-style", "1=1"]), 0)
+        request = forward.call_args[0][1]
+        self.assertEqual(request.split("\t"), [
+            str(main), "layerstyle=3=red, 2", "layerorder=1, 3", "layerstyle=1=1"])
+        for line, reply in ((request, b"OK\n"),
+                            (str(main) + "\tlayerorder=40/0", None)):
+            view = self.compare()
+            conn = Mock()
+            conn.recv.return_value = line.encode("utf-8") + b"\n"
+            view.server_sock = Mock()
+            view.server_sock.accept.return_value = (conn, None)
+            view.present = Mock()
+            view.open_request = Mock(return_value="OK")
+            view.on_incoming(None, None)
+            if reply:
+                conn.sendall.assert_called_once_with(reply)
+                self.assertEqual(view.open_request.call_args[1]["layer_options"], {
+                    "styles": [(3, "#FF5040", 2), (1, None, 1)], "order": [1, 3]})
+            else:
+                self.assertTrue(conn.sendall.call_args[0][0].startswith(b"ERR "))
+                view.open_request.assert_not_called()
+
+    def test_headless_composite_takes_the_layer_options(self):
+        try:
+            import gi
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf, GLib
+        except (ImportError, ValueError):
+            self.skipTest("GdkPixbuf unavailable")
+        a, b = self.merge_inputs()       # each: 3/0 (row A) over 1/0 (row B)
+        def export(name, *args):
+            out = str(self.folder / name)
+            parsed = fe.parse_args(["--merge-layers", str(a), str(b),
+                                    "--composite", out] + list(args))
+            self.assertEqual(fe.export_composite(parsed[-2], out, options=parsed[-4]), 0)
+            doc, parts = fe.capture_planes(out, 2, 2)
+            meta = fe.Viewer.parse_metadata(fe.read_png_metadata(out).splitlines())
+            self.assertEqual(len(fe.layer_legend_rows(
+                parts[0]["path"], meta["legend"], doc)), 4)
+            top = GdkPixbuf.Pixbuf.new_from_file(out).get_pixels()[:4]
+            stack = [(p["source"], p["layer"]) for p in reversed(doc["layers"])]
+            return stack, tuple(top), [e["color"] for e in meta["legend"]]
+        with patch.multiple(fe, GdkPixbuf=GdkPixbuf, GLib=GLib), patch("sys.stdout"):
+            plain = export("plain.png")
+            self.assertEqual(plain[0], [(0, 1), (0, 3), (1, 1), (1, 3)])
+            # nothing matches: the same picture, no error
+            self.assertEqual(export("none.png", "--layer-order", "5,0",
+                                    "--layer-style", "9=red,3"), plain)
+            # the first input's first entry, its top plane, over the second
+            stack, top, legend = export("styled.png", "--layer-order", "7,1",
+                                        "--layer-style", "1=#00FFFF")
+            self.assertEqual(stack, [(0, 1), (1, 1), (1, 3), (0, 3)])
+            # that plane is (3, 0, 0), a dark shade of its legend's red
+            self.assertEqual(plain[1], (3, 0, 0, 255))
+            self.assertEqual(top, (0, 3, 3, 255))
+            self.assertEqual(legend, ["#00ffff"] + plain[2][1:])
 
     def test_unlinked_and_ambiguous_comparisons_use_panel(self):
         self.assertTrue(self.compare().layer_panel_shown())
@@ -145,12 +354,8 @@ class LayerLegendTest(unittest.TestCase):
                                     + json.dumps(doc).encode("utf-8"))
         main.write_bytes(png[:-12] + chunk + png[-12:])
 
-    def test_open_main_without_script_or_sidecar_and_save(self):
-        main, folder, doc = self.make_capture()
-        fe.write_png_metadata(main, "note=changed\n")
-        self.assertEqual(fe.read_png_metadata(main), "note=changed\n")
-        self.assertEqual(json.loads(fe.read_png_metadata(main, layers=True)), doc)
-        view = self.compare()
+    def open_main(self, main, options=None):
+        view = self.compare(options)
         view.layer_mode = False
         view.path = str(main)
         view.pixbuf.get_width.return_value = view.pixbuf.get_height.return_value = 2
@@ -159,6 +364,14 @@ class LayerLegendTest(unittest.TestCase):
         view.legend_items = view.legend_items[:2]
         view.decode_layers = lambda specs: ([(spec, Mock()) for spec in specs], None)
         view.open_capture_layers()
+        return view
+
+    def test_open_main_without_script_or_sidecar_and_save(self):
+        main, folder, doc = self.make_capture()
+        fe.write_png_metadata(main, "note=changed\n")
+        self.assertEqual(fe.read_png_metadata(main), "note=changed\n")
+        self.assertEqual(json.loads(fe.read_png_metadata(main, layers=True)), doc)
+        view = self.open_main(main)
         self.assertEqual(view.path, str(main))
         self.assertTrue(view.browsable_capture())
         self.assertEqual([layer["path"] for layer in view.layers],
