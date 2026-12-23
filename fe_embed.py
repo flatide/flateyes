@@ -79,6 +79,7 @@ implementations and fails loudly on drift.
 import argparse
 import array
 import bisect
+import io
 import itertools
 import json
 import math
@@ -2902,7 +2903,7 @@ def _system_fonts():
             out = proc.communicate()[0]
     except OSError:
         out = b""
-    for line in out.decode("utf-8", "replace").splitlines():
+    for line in os.fsdecode(out).split("\n"):
         path, _, index = line.partition("\t")
         if path.lower().endswith(_FONT_EXTS) \
                 and "lastresort" not in path.lower():
@@ -3623,6 +3624,37 @@ def export_legend(path, out_path, legend=None, **options):
 # command line
 # ---------------------------------------------------------------------------
 
+# Python takes the command line and the standard streams to be in the
+# locale's charset.  Under LANG=C that is ASCII before python 3.7 (later
+# versions switch to UTF-8 there): Korean text could not be embedded and
+# ended --dump with a UnicodeEncodeError.  Where the charset has no
+# Korean these two use UTF-8.  Paths are left alone: the way python
+# decoded them is the way they open.
+
+def _typed_text(value, charset=None):
+    """Text from the command line (or stdin: pass its charset) as it was
+    typed, not as a charset without Korean decoded it."""
+    charset = charset or sys.getfilesystemencoding()
+    try:
+        "\uac00".encode(charset)
+    except UnicodeEncodeError:
+        try:
+            return value.encode(charset, "surrogateescape").decode("utf-8")
+        except UnicodeError:
+            pass   # typed in that very charset
+    return value
+
+
+def _put_text(value):
+    """Metadata text on stdout, in UTF-8 when its charset cannot hold it."""
+    try:
+        sys.stdout.write(value)
+    except UnicodeEncodeError:   # nothing of it went out yet
+        sys.stdout.flush()
+        sys.stdout.buffer.write(value.encode("utf-8"))
+        sys.stdout.buffer.flush()
+
+
 def parse_anno_option(kind, value):
     """One --box/--ellipse/--line/--ruler/--text value, using the same
     friendly syntax as the flateyes command line (optional style fields,
@@ -3844,7 +3876,7 @@ def build_parser():
             ("ruler", "X1,Y1,X2,Y2"),
             ("text", "X,Y[,STYLE...],TEXT")):
         parser.add_argument("--" + kind, action=_AnnoOption, const=kind,
-                            metavar=metavar, dest="annos",
+                            type=_typed_text, metavar=metavar, dest="annos",
                             help="add a %s annotation (repeatable; COLOR"
                                  " is a palette name or #RRGGBB)" % kind)
     parser.add_argument("--json", metavar="FILE",
@@ -3863,7 +3895,7 @@ def build_parser():
                              "LABEL\"; flateyes draws it as a swatch "
                              "table at the bottom-right (with --append "
                              "it replaces a stored legend)")
-    parser.add_argument("--note", metavar="TEXT",
+    parser.add_argument("--note", metavar="TEXT", type=_typed_text,
                         help="one free text for the whole image, no "
                              "position or style (flateyes shows it at "
                              "the top-left; a literal \\n breaks the "
@@ -3872,7 +3904,7 @@ def build_parser():
     parser.add_argument("--ppu", type=float, metavar="N",
                         help="pixels per unit stored with the "
                              "annotations (ruler scale)")
-    parser.add_argument("--unit", metavar="U",
+    parser.add_argument("--unit", metavar="U", type=_typed_text,
                         help="unit label for --ppu (default: um)")
     parser.add_argument("--append", action="store_true",
                         help="keep annotations already embedded instead "
@@ -4096,8 +4128,8 @@ def main(argv=None):
                 return 1
             if len(args.png) > 1:
                 sys.stdout.write("==> %s <==\n" % path)
-            sys.stdout.write(text if text is not None
-                             else "(no embedded metadata)\n")
+            _put_text(text if text is not None
+                      else "(no embedded metadata)\n")
         return 0
     if args.strip:
         if args.annos or args.json or args.ppu or args.note or args.legend:
@@ -4115,7 +4147,8 @@ def main(argv=None):
     if args.json:
         try:
             if args.json == "-":
-                data = json.load(sys.stdin)
+                data = json.loads(_typed_text(sys.stdin.read(),
+                                              sys.stdin.encoding))
             else:
                 with open(args.json, "r", encoding="utf-8") as handle:
                     data = json.load(handle)
@@ -4450,6 +4483,49 @@ def _selftest_thumbnail(check, base, src, fonts):
     check("thumbnail --show: unknown kind rejected", ok)
 
 
+def _selftest_locale(check, stamped):
+    """Korean text under a locale whose charset has none, as with LANG=C
+    before python 3.7 - acted out, whatever this one is."""
+    raw = "한글 5\xb5m".encode("utf-8")
+    check("LANG=C: Korean text is taken as it was typed",
+          [_typed_text(raw.decode(charset, "surrogateescape"), charset)
+           for charset in ("ascii", "latin-1", "utf-8")]
+          == ["한글 5\xb5m"] * 3
+          and _typed_text("5\xb5m", "latin-1") == "5\xb5m"
+          and _typed_text("한글", "euc-kr") == "한글")
+    handle, path = tempfile.mkstemp(suffix=".png")
+    with os.fdopen(handle, "wb") as png:
+        png.write(stamped)
+
+    def run(args, stdin=""):
+        """main(args + the file) with ASCII streams: (exit code, output)."""
+        real = sys.stdin, sys.stdout, sys.getfilesystemencoding
+        out = io.BytesIO()
+        sys.stdin = io.TextIOWrapper(io.BytesIO(stdin.encode("utf-8")),
+                                     "ascii", "surrogateescape")
+        sys.stdout = io.TextIOWrapper(out, "ascii", "surrogateescape")
+        sys.getfilesystemencoding = lambda: "ascii"
+        try:
+            code = main([arg.encode("utf-8").decode("ascii", "surrogateescape")
+                         for arg in args] + [path])
+            sys.stdout.flush()
+            return code, out.getvalue()
+        finally:
+            sys.stdin, sys.stdout, sys.getfilesystemencoding = real
+
+    try:
+        check("LANG=C: --dump prints Korean metadata",
+              run(["--dump"]) == (0, extract_text(stamped).encode("utf-8")))
+        code, _ = run(["--note", "노트", "--text", "1,2,불량", "--json", "-"],
+                      '{"ppu": 2, "unit": "\xb5m"}')
+        annos, _, unit, note, _ = read(path)
+        check("LANG=C: --note, --text and --json - store Korean text",
+              code == 0 and note == "노트" and unit == "\xb5m"
+              and [anno["text"] for anno in annos] == ["불량"])
+    finally:
+        os.unlink(path)
+
+
 def selftest():
     failures = []
 
@@ -4506,6 +4582,7 @@ def selftest():
               serialize_anno(parse_anno_option("text", "-5,-8,size=20,-x-"))]
           and cli.note == "-dash-led note" and cli.json == "-"
           and cli.png == ["-a.png"])
+    _selftest_locale(check, stamped)
     _selftest_export(check)
 
     tried_flateyes = False
