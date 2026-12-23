@@ -846,6 +846,11 @@ flateyes chip.png
   - 위 레이어에 가려진 픽셀은 강조해도 보이지 않는다.
   - 줄여 볼수록 도형이 실제보다 커 보이고, speckle 같은 무늬는 촘촘해져 꽉 찬 면처럼
     보인다. 1 px은 100%부터, 2·3 px은 그 배율(200%·300%)부터 원본 픽셀 그대로다.
+- **모든 레이어를 한꺼번에 강조(`v`)**: 누를 때마다 1 px → 2 px → 3 px → 강조 없음 →
+  1 px … 순으로 바뀐다. 레이어마다 강조가 다르면 먼저 모두 1 px로 맞춘다. 꺼 둔 레이어에도
+  적용되고 색은 그대로다.
+  - 위 레이어의 도형도 함께 커지므로, 도형이 빽빽한 그림에서는 아래 레이어가 더 가려진다.
+    그럴 때는 위 레이어를 끄거나 볼 레이어만 우클릭해 강조한다.
 - **Reset All Layers**는 모든 레이어의 색과 강조를 되돌린다.
 - 실행할 때 정하려면 아래 [실행 옵션](#실행-옵션으로-레이어-색강조순서-지정)을 쓴다.
 - 보는 동안만 적용된다. 캡처를 다시 열면 원래대로이고 `Ctrl+S`로도 저장되지 않는다.
@@ -854,7 +859,7 @@ flateyes chip.png
   5x5픽셀). 병합 캡처를 저장하면 `.layers/`의 레이어 PNG와 범례에는 바꾼 색만 들어가고
   강조는 들어가지 않는다.
 - 차이 표시(diff)는 계속 파일의 원본 픽셀끼리 비교한다. 레이어 패널을 쓰는 일반 비교에는
-  이 메뉴가 없다.
+  이 메뉴가 없고, `v`는 floe2 레이어에만 적용된다.
 
 #### 실행 옵션으로 레이어 색·강조·순서 지정
 
@@ -935,6 +940,7 @@ flateyes merged.png
 | `g` / `Shift+G` | 다음 / 이전 차이 영역으로 이동 (diff가 꺼져 있으면 켜면서 첫 영역으로) |
 | `l` | 레이어 패널 표시/숨김 (floe2 범례와 레이어가 연결되면 패널 대신 범례 항목을 클릭) |
 | 범례 항목 우클릭 | 연결된 floe2 레이어의 색 변경, 줄여 봐도 점이 사라지지 않게 강조. [자세히](#레이어-색-변경과-강조) |
+| `v` | 모든 floe2 레이어의 강조를 1 px → 2 px → 3 px → 없음 순으로 바꿈. [자세히](#레이어-색-변경과-강조) |
 
 - 확대 중에 레이어를 옮겨 캔버스가 커지거나 줄어도 화면 중앙의 위치는 고정되어
   옮긴 레이어만 움직인다. 기준 레이어를 옮기면 그 주석도 함께 움직인다.
@@ -1065,7 +1071,7 @@ sudo -u tduser DISPLAY=:1 XAUTHORITY=/home/tduser/.Xauthority \
 | Edit | Undo/Redo (`u` `y`), Select Next/Previous Annotation (`s` `Shift+S`), Edit Selection (`e`), Edit Selection Style (`Shift+E`), Delete Selection (`Delete`), Copy View (`Ctrl+C`), Copy Path (`Ctrl+Shift+C`) |
 | View | Zoom In/Out (`+` `-`), Actual Size (`0`), Fit to Window (`f`), Fullscreen (`F11`/`Enter`), Legend and Note (`i`), Key Help and Readouts (`?`), All Overlays (`Tab`), Highlight Shapes (`h`), Next/Previous Level (`]` `[`), Level Outline (`o`) |
 | Annotate | Ruler (`r`), Ruler Edge Snap (`m`), Draw Shape... (`d`), Text (`t`), Note... (`n`), Set PPU... (`p`) |
-| Layers | Add Layers... (`Ctrl+L`), Layer Panel (`l`), Select Upper/Lower Layer (`]` `[`), Increase/Decrease Opacity (`}` `{`), Move Layer (`a`), Center Layer, Remove Layer, Show Differences (`x`), Next/Previous Difference (`g` `Shift+G`), Save Composite... |
+| Layers | Add Layers... (`Ctrl+L`), Layer Panel (`l`), Select Upper/Lower Layer (`]` `[`), Increase/Decrease Opacity (`}` `{`), Cycle Emphasis (`v`), Move Layer (`a`), Center Layer, Remove Layer, Show Differences (`x`), Next/Previous Difference (`g` `Shift+G`), Save Composite... |
 | Help | Keyboard Shortcuts... (키·마우스 조작 전체 목록), Open Source Licenses... (뷰어가 사용하는 오픈소스 구성 요소와 라이선스 — 이 호스트에서 찾은 라이선스 전문을 함께 표시: 시스템 패키지의 `/usr/share/licenses`·`/usr/share/doc`, 포터블 번들의 `licenses/`), About (`F1`) |
 
 ## 키 조작
@@ -1106,7 +1112,7 @@ sudo -u tduser DISPLAY=:1 XAUTHORITY=/home/tduser/.Xauthority \
 | `Ctrl+C` | 보이는 화면을 클립보드에 복사 — 이미지와 함께 지금 보이는 주석·측정선(ruler)·diff 표시·노트·다음 레벨 외곽선·legend가 화면 그대로 들어간다(legend 열이 보이면 캡처 폭이 그만큼 넓어짐, `i`·`Tab` 토글 반영). 뷰어 조작용 표시(키 안내·배율/경로 상태·레이어 패널·스냅 표시·토스트)는 자동으로 빠진다. 뷰어가 selection을 직접 서비스하므로(클립보드 매니저에 이관하면 원격 X 환경에서 이미지 타깃이 유실될 수 있음) 복사본은 뷰어가 떠 있는 동안 유효하다 |
 | `Ctrl+Shift+S` | `Ctrl+C`와 같은 화면 캡처를 PNG 파일로 저장 (저장 대화상자는 이미지 폴더, 쓰기 불가면 홈 폴더에서 `<이름>_view.png`로 시작) |
 | `Ctrl+Shift+C` | 현재 보고 있는 이미지의 전체 경로를 텍스트로 클립보드에 복사 (스택은 화면에 표시 중인 레벨 이미지, 레이어 비교는 선택한 레이어의 경로). 이미지 복사와 마찬가지로 뷰어가 떠 있는 동안 유효하다 |
-| `Ctrl+L` | 보고 있는 이미지 위에 다른 이미지를 레이어로 쌓아 비교 (여러 장 선택 가능) — 이후 `l` 패널, `1`~`9` 켜기/끄기, `[`/`]` 선택, `{`/`}` 불투명도, 방향키 이동(`a`는 드래그 이동), `x` 차이 표시(`g`/`Shift+G` 차이로 이동). [자세히](#이미지-겹쳐-비교-레이어) |
+| `Ctrl+L` | 보고 있는 이미지 위에 다른 이미지를 레이어로 쌓아 비교 (여러 장 선택 가능) — 이후 `l` 패널, `1`~`9` 켜기/끄기, `[`/`]` 선택, `{`/`}` 불투명도, 방향키 이동(`a`는 드래그 이동), `x` 차이 표시(`g`/`Shift+G` 차이로 이동), `v` floe2 레이어 전체 강조. [자세히](#이미지-겹쳐-비교-레이어) |
 | `Ctrl+S` | 주석·PPU·텍스트 범례 메타데이터 저장 — 자동 저장이 없으므로 이 명시적 저장이 유일한 보존 수단이다. PNG는 원본 파일 안에 `iTXt` 청크로 내장하고(픽셀은 그대로, 다른 뷰어에서도 평범한 PNG로 열리며 파일을 복사하면 주석이 함께 이동), 그 외 포맷은 `<이미지경로>.fe` 사이드카에 저장한다(읽기 전용이면 `~/.cache/flateyes/`). 주석이 없는 상태에서 누르면 저장된 메타데이터를 제거한다 |
 | `p` | PPU(pixels per unit) 입력 — `Ctrl+S`로 저장하면 파일별로 복원된다 (스택 모드에서는 manifest 값 사용) |
 | `[` / `]` | 스택 이전/다음 배율 레벨로 이동 (레이어 비교 중에는 아래/위 레이어 선택) |

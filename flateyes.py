@@ -40,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.36.0"
+VERSION = "1.37.0"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
@@ -1130,13 +1130,14 @@ def save_merged(path, layers, entries, metadata, size, composite=None,
     return len(layers)
 
 
-# Layer color and emphasis (right-click on a linked legend entry).  Like
-# the diff below: no numpy, so whole planes go through bytes.translate,
-# slices and big integers (~50 ms per step for 16 megapixels).
+# Layer color and emphasis (right-click on a linked legend entry, "v").
+# Like the diff below: no numpy, so whole planes go through
+# bytes.translate, slices and big integers.  A layer is one bit there, 8
+# of them to a byte, so 8 emphasized layers draw as fast as one (~70 ms
+# for 16 megapixels).
 
 BRIGHT_LUMINANCE = 0.25   # relative; pure blue is 0.07, magenta 0.28
-_OPAQUE_ONLY = bytes([0] * 255 + [0xFF])           # 255 -> 0xFF, else 0
-_ANY_ALPHA = bytes([0] + [0xFF] * 255)             # nonzero -> 0xFF
+_INK_KINDS = bytes([0] + [2] * 254 + [1])   # alpha -> 1 opaque, 2 see-through
 
 
 def split_rgb(color):
@@ -1185,48 +1186,76 @@ def recolor_pixbuf(src, old, new):
         width, height, width * 4)
 
 
-def emphasis_masks(layers, spots, bounds):
-    """[(color, opacity, px, mask)] of the emphasized layers, bottom
-    first.  mask has a byte per composite pixel: 0xFF where the layer is
-    actually seen, i.e. it paints there and no opaque pixel of the
-    layers above covers it."""
+def ink_planes(layers, spots, bounds):
+    """Where which layer paints: [(plane, [(index, paints, hides)])],
+    bottom first.  plane has a byte per composite pixel, paints = the bits
+    of layers[index] in it, hides = the one of its opaque pixels, which
+    cover what is below.  That is one bit for a floe2 plane, so 8 of them
+    share a byte, and two for a picture with see-through pixels.  Only
+    the places count: hidden layers are in it as well, so showing one
+    reads nothing again."""
     bx, by, bw, bh = bounds
-    shown = [(layer, (x - bx, y - by)) for layer, (x, y)
-             in zip(layers, spots) if layer["visible"] and layer["opacity"] > 0]
-    while shown and not shown[0][0].get("emphasis"):
-        del shown[0]         # nothing below the lowest one matters
+    planes, used = [], 8
+    for index, (layer, (x, y)) in enumerate(zip(layers, spots)):
+        image = layer["pixbuf"]      # a recolored one paints the same
+        if (x, y) != (bx, by) or not image.get_has_alpha() or \
+                (image.get_width(), image.get_height()) != (bw, bh):
+            canvas = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8,
+                                          bw, bh)
+            if canvas is None:
+                raise MemoryError()
+            canvas.fill(0)
+            paint_layer(canvas, image, x - bx, y - by)
+            image = canvas
+        kinds = image.get_pixels()[3::4].translate(_INK_KINDS)
+        paints = sum(kind for kind in (1, 2) if bytes([kind]) in kinds)
+        if not paints:
+            continue                 # an empty layer
+        width = min(paints, 2)
+        if used + width > 8:
+            planes.append([0, []])
+            used = 0
+        planes[-1][0] |= int.from_bytes(kinds, "little") << used
+        planes[-1][1].append((index, paints << used, (paints & 1) << used))
+        used += width
+    return [(ink.to_bytes(bw * bh, "little"), bits) for ink, bits in planes]
 
-    def canvas():
-        buf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, bw, bh)
-        if buf is None:
-            raise MemoryError()
-        buf.fill(0)
-        return buf
 
-    masks = []
-    above = None             # all the layers above, for their alpha only
-    for index in range(len(shown) - 1, -1, -1):
-        layer, spot = shown[index]
-        image = layer_image(layer)
-        if layer.get("emphasis"):
-            own = image
-            if spot != (0, 0) or not image.get_has_alpha() or \
-                    (image.get_width(), image.get_height()) != (bw, bh):
-                own = canvas()
-                paint_layer(own, image, *spot)
-            mask = own.get_pixels()[3::4].translate(_ANY_ALPHA)
-            if above is not None:
-                cover = above.get_pixels()[3::4].translate(_OPAQUE_ONLY)
-                bits = int.from_bytes(mask, "little")
-                bits ^= bits & int.from_bytes(cover, "little")
-                mask = bits.to_bytes(len(mask), "little")
-            masks.append((layer["paint"], layer["opacity"],
-                          layer["emphasis"], mask))
-        if index:
-            if above is None:
-                above = canvas()
-            paint_layer(above, image, spot[0], spot[1], layer["opacity"])
-    return masks[::-1]
+def seen_planes(layers, planes):
+    """What emphasis_marks draws of ink_planes: [(plane, looks)], looks =
+    (bits, color, opacity, px) of the emphasized layers, bottom first, and
+    plane those bits alone, without the pixels that a layer above hides."""
+    covers = [[(hides, layers[index].get("emphasis", 0))
+               for index, _, hides in bits if layers[index]["visible"]
+               and layers[index]["opacity"] >= 100] for _, bits in planes]
+    seen = []
+    for number, (plane, bits) in enumerate(planes):
+        looks = [(paints, layer["paint"], layer["opacity"], layer["emphasis"])
+                 for layer, paints in ((layers[index], paints)
+                                       for index, paints, _ in bits)
+                 if layer.get("emphasis") and layer["visible"]
+                 and layer["opacity"] > 0]
+        if not looks:
+            continue
+        wanted = sum(look[0] for look in looks)
+        hiding = sum(hides for hides, _ in covers[number])
+        # of the layers at a pixel: the topmost hiding one and those over it
+        plane = plane.translate(bytes(
+            value & wanted & -(1 << max((value & hiding).bit_length() - 1, 0))
+            for value in range(256)))
+        # A higher plane is drawn over this one: where its dots are as
+        # large they hide these by themselves.
+        largest = max(look[3] for look in looks)
+        for above in range(number + 1, len(planes)):
+            thin = sum(hides for hides, px in covers[above] if px < largest)
+            if thin:
+                hidden = planes[above][0].translate(bytes(
+                    0xFF if value & thin else 0 for value in range(256)))
+                kept = int.from_bytes(plane, "little")
+                kept ^= kept & int.from_bytes(hidden, "little")
+                plane = kept.to_bytes(len(plane), "little")
+        seen.append((plane, looks))
+    return seen
 
 
 def style_layer(layer, entry, color=None, emphasis=None):
@@ -1350,9 +1379,9 @@ def pool_rows(data, width, spans):
 
 
 def pool_mask(mask, size, shown, area, grow):
-    """The part area (x, y, w, h) of a 0/0xFF byte mask of size drawn at
-    shown pixels: a screen pixel is set when any mask pixel falls on it
-    (smoothing would average a lone dot into the black around it)."""
+    """The part area (x, y, w, h) of a byte plane of size drawn at shown
+    pixels: a screen pixel has every bit of the plane's pixels that fall
+    on it (smoothing would average a lone dot into the black around it)."""
     x, y, w, h = area
     cols = pool_spans(size[0], shown[0], x, w, grow)
     data = pool_rows(mask, size[0], pool_spans(size[1], shown[1], y, h, grow))
@@ -1363,34 +1392,50 @@ def pool_mask(mask, size, shown, area, grow):
     return b"".join([data[row::h] for row in range(h)])
 
 
-def mask_pixbuf(mask, width, height, color):
-    """A 0/0xFF byte mask as solid pixels of color, clear elsewhere."""
-    data = bytearray(bytes(split_rgb(color) + (0,)) * (width * height))
-    data[3::4] = mask
+def mark_pixbuf(pooled, width, height, looks):
+    """A pooled plane as pixels, each in the color of the topmost layer of
+    looks ((bits, color, opacity), bottom first) it has; clear elsewhere."""
+    colors = [(0, 0, 0, 0)] * 256
+    for bits, color, opacity in looks:
+        rgba = split_rgb(color) + (int(round(opacity * 255 / 100.0)),)
+        colors = [rgba if value & bits else below
+                  for value, below in enumerate(colors)]
+    data = bytearray(4 * width * height)
+    for i in range(4):
+        data[i::4] = pooled.translate(bytes(rgba[i] for rgba in colors))
     return GdkPixbuf.Pixbuf.new_from_bytes(   # bytes: see diff_layers
         GLib.Bytes.new(bytes(data)), GdkPixbuf.Colorspace.RGB, True, 8,
         width, height, width * 4)
 
 
-def emphasis_marks(masks, size, shown, area):
-    """[(pixbuf, opacity)] to paint over the part area (x, y, w, h) of a
-    composite of size drawn at shown (w, h) pixels: the emphasized
-    layers' pixels (emphasis_masks), each at least that layer's 1-3
+def emphasis_marks(seen, size, shown, area):
+    """The pixbufs to paint, in this order, over the part area (x, y, w,
+    h) of a composite of size drawn at shown (w, h) pixels: the pixels of
+    the emphasized layers (seen_planes), each at least that layer's 1-3
     screen pixels large and in its full color.  Reduced to fit, a lone
     pixel of a 4000 px image averages down to 1/25 of its brightness at
     800 px; these put it back.  Empty where the pixels are that large
     already (enlarged, or 1 px at 100%)."""
     zoom = max(shown[0] // size[0], 1)   # whole steps above 100%
     marks = []
-    for color, opacity, px, mask in masks:
-        if shown[0] >= size[0] and px <= zoom:
-            continue
-        bits = pool_mask(mask, size, shown, area, px - zoom)
-        marks.append((mask_pixbuf(bits, area[2], area[3], color), opacity))
+    for plane, looks in seen:
+        # Neighbours with dots of one size share a pixbuf, where the upper
+        # one wins; what lies under a see-through layer is painted first.
+        runs = []
+        for bits, color, opacity, px in looks:
+            if shown[0] >= size[0] and px <= zoom:
+                continue
+            if not runs or runs[-1][0] != px or opacity < 100:
+                runs.append((px, []))
+            runs[-1][1].append((bits, color, opacity))
+        pooled = dict((px, pool_mask(plane, size, shown, area, px - zoom))
+                      for px in set(px for px, _ in runs))
+        marks.extend(mark_pixbuf(pooled[px], area[2], area[3], run)
+                     for px, run in runs)
     return marks
 
 
-def stamp_emphasis(composite, masks, shown):
+def stamp_emphasis(composite, seen, shown):
     """The full-size composite with the emphasis as it looks at shown
     (w, h) pixels, for a file: at 20% a dot kept at 1 screen px is 5x5
     image pixels, so the file reduced alike looks like the screen.
@@ -1398,17 +1443,16 @@ def stamp_emphasis(composite, masks, shown):
     size = (composite.get_width(), composite.get_height())
     if shown[0] > size[0]:
         return composite
-    marks = emphasis_marks(masks, size, shown, (0, 0) + tuple(shown))
+    marks = emphasis_marks(seen, size, shown, (0, 0) + tuple(shown))
     if not marks:
         return composite
     composite = composite.copy()
     if composite is None:
         raise MemoryError()
-    for mark, opacity in marks:
+    for mark in marks:
         mark.composite(composite, 0, 0, size[0], size[1], 0, 0,
                        float(size[0]) / shown[0], float(size[1]) / shown[1],
-                       GdkPixbuf.InterpType.NEAREST,
-                       int(round(opacity * 255 / 100.0)))
+                       GdkPixbuf.InterpType.NEAREST, 255)
     return composite
 
 
@@ -1661,8 +1705,8 @@ def export_composite(specs, out_path, ppu=None, unit=None, note=None,
                                            LAYER_BACKDROP)
                 if composite is None:
                     raise MemoryError("not enough memory")
-                composite = stamp_emphasis(
-                    composite, emphasis_masks(parts, spots, bounds), size)
+                composite = stamp_emphasis(composite, seen_planes(
+                    parts, ink_planes(parts, spots, bounds)), size)
             count = save_merged(out_path, parts, entries, lines, size,
                                 composite)
         except (GLib.Error, OSError, ValueError, MemoryError) as exc:
@@ -1848,7 +1892,9 @@ class Viewer(object):
         self.layer_rows = []        # per layer: (check, name, scale, percent)
         self.legend_row_by_path = {}  # fixed for the comparison
         self.layer_by_legend_row = {}  # current indices after adds/removals
-        self.emphasis_masks = []       # of the composite (emphasis_masks())
+        self.composed = None           # what the composite was made of
+        self.layer_ink = None          # (positions, ink_planes()), read once
+        self.emphasis_seen = []        # seen_planes() of it, for the marks
         self.legend_menu = None        # the last show_layer_menu
         # Diff ("x"): the base and the selected layer compared pixel by
         # pixel where they sit (diff_layers); the marks are an overlay.
@@ -3327,13 +3373,13 @@ class Viewer(object):
             self.show_toast("Not enough memory to draw %dx%d pixels"
                             % (w, h))
             return
-        marks = emphasis_marks(self.emphasis_masks, (img_w, img_h),
+        marks = emphasis_marks(self.emphasis_seen, (img_w, img_h),
                                self.rendered_size, want)
         if marks:
             if (rend_w, rend_h) == (img_w, img_h):
                 piece = piece.copy()     # never into the picture itself
-            for mark, opacity in marks:
-                paint_layer(piece, mark, opacity=opacity)
+            for mark in marks:
+                paint_layer(piece, mark)
         self.tile = (self.pixbuf, self.rendered_size, want)
         self.canvas.move(self.image, x, y)
         self.image.set_from_pixbuf(piece)
@@ -3707,7 +3753,8 @@ class Viewer(object):
         self.layers = []
         self.legend_row_by_path = {}
         self.layer_by_legend_row = {}
-        self.emphasis_masks = []
+        self.composed = self.layer_ink = None
+        self.emphasis_seen = []
         self.layer_active = 0
         self.layer_align = False
         self.layer_drag = None
@@ -3765,22 +3812,23 @@ class Viewer(object):
                 old_x, old_y = self.layer_geom[1]
                 keep = (world[0] + old_x - spots[0][0],
                         world[1] + old_y - spots[0][1])
-        composite = compose_layers(self.layers, spots, bounds,
-                                   self.layer_backdrop())
-        if composite is None:
-            self.show_toast("Not enough memory to compose %dx%d pixels"
-                            % bounds[2:])
-            return
-        try:
-            self.emphasis_masks = emphasis_masks(self.layers, spots, bounds)
-        except MemoryError:
-            self.emphasis_masks = []
-            self.show_toast("Not enough memory to emphasize a layer")
         level = self.levels[0]
-        level["pixbuf"] = self.pixbuf = composite
+        backdrop = self.layer_backdrop()
+        shown = (spots, bounds, backdrop, [
+            (layer_image(layer), layer["visible"], layer["opacity"])
+            for layer in self.layers])
+        if shown != self.composed:   # else only the emphasis changed
+            composite = compose_layers(self.layers, spots, bounds, backdrop)
+            if composite is None:
+                self.show_toast("Not enough memory to compose %dx%d pixels"
+                                % bounds[2:])
+                return
+            self.composed = shown
+            level["pixbuf"] = self.pixbuf = composite
+            self.snap_cache = self.snap_last = None  # new pixels to snap to
+        self.update_emphasis(spots, bounds)
         level["center"] = layer_center(self.layers, spots, bounds)
         self.layer_geom = geom
-        self.snap_cache = self.snap_last = None  # new pixels under the snap
         if moved:
             # the world <-> pixel mapping moved: re-place every overlay
             self.anno_drawn = self.ruler_drawn = self.hint_drawn = None
@@ -3796,6 +3844,22 @@ class Viewer(object):
         self.update_diff()       # the compared pair may have moved
         self.update_title()
         self.sync_layer_panel()
+
+    def update_emphasis(self, spots, bounds):
+        """Work out what update_tile marks.  The layers are read for it
+        the first time only, and again after one moved, came or went."""
+        key = (spots, bounds, [layer["pixbuf"] for layer in self.layers])
+        if self.layer_ink is not None and self.layer_ink[0] != key:
+            self.layer_ink = None
+        self.emphasis_seen = []
+        if not any(layer.get("emphasis") for layer in self.layers):
+            return
+        try:
+            if self.layer_ink is None:
+                self.layer_ink = (key, ink_planes(self.layers, spots, bounds))
+            self.emphasis_seen = seen_planes(self.layers, self.layer_ink[1])
+        except MemoryError:
+            self.show_toast("Not enough memory to emphasize the layers")
 
     def layer_backdrop(self):
         """The fill under the composite (0xRRGGBBAA), on screen and so in
@@ -4562,7 +4626,7 @@ class Viewer(object):
             merge = ([layer.copy() for layer in self.layers],
                      entries, bounds[:2])
         try:
-            pixbuf = stamp_emphasis(self.pixbuf, self.emphasis_masks,
+            pixbuf = stamp_emphasis(self.pixbuf, self.emphasis_seen,
                                     self.rendered_size)
         except MemoryError:
             self.show_toast("Not enough memory to save the emphasis")
@@ -4794,6 +4858,30 @@ class Viewer(object):
         self.sync_legend_layers()
         self.show_toast("layer %d %s: %s%s" % (
             row + 1, text, entry["label"], self.layer_hidden_note(index)))
+
+    def floe2_layers(self):
+        """[(layer, legend entry)] of the layers the legend is linked to:
+        dots and shapes in one color, not the pictures compared to them."""
+        return [(layer, self.legend_entries[row]) for layer, row
+                in zip(self.layers, self.layer_rows_in_legend())
+                if row is not None]
+
+    def cycle_emphasis(self):
+        """"v": the emphasis of the right-click menu for all floe2 layers
+        at once, around none, 1, 2, 3 px.  Layers that differ start
+        together at 1 px."""
+        layers = self.floe2_layers()
+        if not layers:
+            self.show_toast("no floe2 layers to emphasize")
+            return
+        now = set(layer.get("emphasis", 0) for layer, _ in layers)
+        px = (now.pop() + 1) % (self.EMPHASIS_MAX + 1) if len(now) == 1 else 1
+        for layer, entry in layers:
+            style_layer(layer, entry, emphasis=px)
+        self.refresh_layers()
+        self.sync_legend_layers()
+        self.show_toast("all layers: dots at least %d px on screen" % px
+                        if px else "all layers: no emphasis")
 
     def reset_layer_looks(self):
         """Every layer back to its own color, without emphasis."""
@@ -8679,6 +8767,8 @@ class Viewer(object):
                 ("Select _Lower Layer", "bracketleft", None, layered),
                 ("_Increase Opacity", "braceright", None, layered),
                 ("_Decrease Opacity", "braceleft", None, layered),
+                ("Cycle _Emphasis", "v", None,
+                 lambda: layered() and bool(self.floe2_layers())),
                 None,
                 ("_Move Layer", "a", lambda: self.layer_align, layered),
                 ("_Center Layer", None, None,
@@ -8857,6 +8947,8 @@ class Viewer(object):
             ("click legend", "show / hide the linked floe2 layer"),
             ("right-click legend", "its color, and emphasis: dots that stay"
                                    " visible zoomed out"),
+            ("v", "emphasis of all floe2 layers: dots at least 1, 2, 3 px,"
+                  " off"),
             ("1 - 9", "layer on / off  (1 = the base at the bottom, or the"
                       " top entry of a linked legend)"),
             ("[ / ]", "select the layer below / above"),
@@ -9374,6 +9466,8 @@ class Viewer(object):
             else:
                 self.show_toast("no layers: Ctrl+L stacks images over"
                                 " this one")
+        elif key in ("v", "V") and not ctrl:  # dots stay visible
+            self.cycle_emphasis()
         elif key in ("g", "G") and not ctrl:  # to the next difference
             self.goto_difference(-1 if shift else 1)
         elif self.layer_mode and len(key) in (1, 4) \

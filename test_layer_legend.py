@@ -22,7 +22,8 @@ class LayerLegendTest(unittest.TestCase):
         self.lines = ["box #ff0000 solid A", "box #00ff00 solid B",
                       "box #0000ff solid C"]
         self.press = SimpleNamespace(button=1, type=1)
-        gdk = SimpleNamespace(EventType=SimpleNamespace(BUTTON_PRESS=1))
+        gdk = SimpleNamespace(EventType=SimpleNamespace(BUTTON_PRESS=1),
+                              ModifierType=SimpleNamespace(CONTROL_MASK=4, SHIFT_MASK=1))
         glib = SimpleNamespace(markup_escape_text=str)
         gtk = patch.multiple(fe, Gdk=gdk, GLib=glib)
         gtk.start()
@@ -155,17 +156,95 @@ class LayerLegendTest(unittest.TestCase):
                       {"pixbuf": plane((0, 200, 0, 255), clear, clear, clear),
                        "visible": True, "opacity": 100, "offset": (0, 0)}]
 
-            def masks():
-                return fe.emphasis_masks(layers, *fe.layer_layout(layers))
-            self.assertEqual(masks(), [("#FF4FD8", 100, 2, b"\0\xff\0\xff")])
+            def seen():
+                return fe.seen_planes(layers, fe.ink_planes(
+                    layers, *fe.layer_layout(layers)))
+            self.assertEqual(seen(), [(b"\0\1\0\1", [(1, "#FF4FD8", 100, 2)])])
             layers[1]["offset"] = (1, 0)      # the canvas grows to 5 px
-            self.assertEqual(masks()[0][3], b"\xff\0\0\xff\0")
+            self.assertEqual(seen()[0][0], b"\1\0\0\1\0")
             layers[1]["opacity"] = 50         # see-through covers nothing
-            self.assertEqual(masks()[0][3], b"\xff\xff\0\xff\0")
+            self.assertEqual(seen()[0][0], b"\1\1\0\1\0")
+            # nor do the see-through pixels of a picture
+            layers[1] = dict(layers[1], opacity=100, offset=(0, 0), pixbuf=plane(
+                (0, 200, 0, 254), (0, 200, 0, 255), clear, (0, 200, 0, 1)))
+            self.assertEqual(seen()[0][0], b"\1\0\0\1")
             layers[0]["visible"] = False
-            self.assertEqual(masks(), [])
+            self.assertEqual(seen(), [])
         self.assertEqual(fe.brighter_color("#800080"), "#FF00FF")
         self.assertEqual(fe.brighter_color("#808080"), "#FFFFFF")
+
+    def test_emphasis_of_many_layers_looks_as_if_drawn_one_by_one(self):
+        try:
+            import gi
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf, GLib
+        except (ImportError, ValueError):
+            self.skipTest("GdkPixbuf unavailable")
+        rng = random.Random(7)
+        size, shown, count = (12, 9), (8, 6), 11       # more than a byte has bits
+        for px in (1, 3, None):                        # None: they differ
+            alphas = [[rng.choice((0, 0, 0, 255, 255 if i % 4 else 120))
+                       for _ in range(size[0] * size[1])] for i in range(count)]
+            layers = [{"pixbuf": GdkPixbuf.Pixbuf.new_from_bytes(
+                           GLib.Bytes.new(b"".join(bytes((9, 9, 9, a)) for a in alpha)),
+                           GdkPixbuf.Colorspace.RGB, True, 8, size[0], size[1],
+                           size[0] * 4),
+                       "visible": i != 5, "opacity": 100, "offset": (0, 0),
+                       "emphasis": i % 4 if px is None else px,
+                       "paint": "#%02X0000" % (i + 1)}
+                      for i, alpha in enumerate(alphas)]
+            want = {}
+            for i, layer in enumerate(layers):
+                grow = layer["emphasis"] - 1
+                for at in range(size[0] * size[1]):
+                    if grow < 0 or not layer["visible"] or not alphas[i][at] or any(
+                            alphas[k][at] == 255 and layers[k]["visible"]
+                            for k in range(i + 1, count)):
+                        continue
+                    x, y = ((2 * v + 1) * dst // (2 * src) for v, src, dst in
+                            zip((at % size[0], at // size[0]), size, shown))
+                    steps = range(grow // 2 - grow, grow // 2 + 1)
+                    want.update(((x + dx, y + dy), i + 1) for dx in steps for dy in steps
+                                if 0 <= x + dx < shown[0] and 0 <= y + dy < shown[1])
+            got = {}
+            with patch.multiple(fe, GdkPixbuf=GdkPixbuf, GLib=GLib):
+                planes = fe.ink_planes(layers, *fe.layer_layout(layers))
+                for mark in fe.emphasis_marks(fe.seen_planes(layers, planes), size,
+                                              shown, (0, 0) + shown):
+                    data = mark.get_pixels()
+                    got.update(((at % shown[0], at // shown[0]), data[4 * at])
+                               for at in range(shown[0] * shown[1]) if data[4 * at + 3])
+            with self.subTest(px=px):
+                self.assertEqual(len(planes), 2)
+                self.assertEqual(got, want)
+
+    def test_v_cycles_the_emphasis_of_all_floe2_layers(self):
+        self.export()
+        for view in (self.compare(), self.open_main(self.make_capture()[0])):
+            view.browser_active, view.legend_swatch = False, Mock()
+
+            def press():
+                self.assertTrue(view.run_command("v", 0))
+                return [layer.get("emphasis", 0) for layer in view.layers]
+            count = len(view.layers)
+            view.layers[0].update(color="#00FFFF", tinted="recolored")
+            view.toggle_layer(count - 1)
+            for px in (1, 2, 3, 0, 1):
+                self.assertEqual(press(), [px] * count)
+                view.show_toast.assert_called_with(
+                    "all layers: dots at least %d px on screen" % px if px
+                    else "all layers: no emphasis")
+            # colors and hidden layers stay as they are
+            self.assertEqual((view.layers[0]["paint"], view.layers[0]["tinted"]),
+                             ("#00FFFF", "recolored"))
+            self.assertFalse(view.layers[-1]["visible"])
+            view.layers[1]["emphasis"] = 3       # from its own menu
+            self.assertEqual(press(), [1] * count)
+            view.attach_layers([({"path": "photo.png"}, Mock())])
+            self.assertEqual(press(), [2] * count + [0])
+        view.layers = []                         # an image without layers
+        self.assertEqual(press(), [])
+        view.show_toast.assert_called_with("no floe2 layers to emphasize")
 
     def test_layer_options_count_the_legend_from_the_top(self):
         entries, _ = fe.parse_legend_text("\n".join(self.lines), "test")
@@ -435,6 +514,8 @@ class LayerLegendTest(unittest.TestCase):
             self.assertEqual([i for i, layer in enumerate(view.layers)
                               if not layer["visible"]], [index])
             view.toggle_layer(index)
+        view.cycle_emphasis()
+        self.assertEqual([l["emphasis"] for l in view.layers], [1] * 4)
         view.annotation_paths = lambda: []
         view.is_png = True
         view.note, view.ppu, view.unit, view.annotations = "saved", 1, "um", []
