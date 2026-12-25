@@ -23,6 +23,7 @@ import colorsys
 import errno
 import glob
 import hashlib
+import io
 import json
 import math
 import os
@@ -40,11 +41,70 @@ from concurrent.futures import ThreadPoolExecutor
 
 APP = "flateyes"        # lowercase: socket names, cache dir, CLI messages
 APP_TITLE = "FlatEyes"  # display name
-VERSION = "1.37.1"
+VERSION = "1.37.2"
 
 # GTK modules are imported lazily (only when this process becomes the window
 # owner) so the frequent "forward and exit" path stays fast.
 Gtk = Gdk = GdkPixbuf = GLib = Pango = None
+
+
+# ---------------------------------------------------------------------------
+# LANG=C
+# ---------------------------------------------------------------------------
+
+# Python before 3.7 takes LANG=C for ASCII, and that is settled when it
+# starts: Korean arguments and file names become lone surrogates.  They
+# still open files and can be sent to a running instance byte for byte,
+# but GTK does not take them.
+ASCII_ONLY = __name__ == "__main__" \
+    and sys.getfilesystemencoding() == "ascii"
+
+
+def restart_in_utf8():
+    """Before GTK comes in: if python is ASCII_ONLY, run this command
+    again in the place of this process, with LC_CTYPE set to a UTF-8
+    locale, as newer versions do on their own (PEP 538).  Returns when
+    there is no need, and also when the host has no such locale: ASCII
+    names work all the same."""
+    if not ASCII_ONLY or "FLATEYES_RESTARTED" in os.environ:
+        return
+    import locale
+    from subprocess import _args_from_interpreter_flags
+    # The rest stays "C": with a locale the host lacks anywhere in it
+    # setlocale(LC_ALL, "") fails, and python 3.6 reads argv in ASCII.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("LC_")}
+    env.update(LANG="C", FLATEYES_RESTARTED="1")
+    for name in ("en_US.UTF-8", "C.UTF-8", "ko_KR.UTF-8"):
+        try:
+            locale.setlocale(locale.LC_CTYPE, name)
+            env["LC_CTYPE"] = name
+            # python finds sys.executable by argv[0], which a launcher
+            # may have set to anything ("exec -a")
+            python = os.readlink("/proc/self/exe")
+            if os.path.realpath(sys.executable or "") == python:
+                python = sys.executable
+            os.execve(python, [python] + _args_from_interpreter_flags()
+                      + sys.argv, env)
+        except (locale.Error, OSError):
+            continue
+    sys.stderr.write("%s: no en_US.UTF-8, C.UTF-8 or ko_KR.UTF-8 locale "
+                     "here: Korean file names and texts will fail (set LC_ALL "
+                     "to another UTF-8 locale, see locale -a)\n" % APP)
+
+
+def read_stdin():
+    """The text on stdin; bytes that are none raise a ValueError.  If
+    python is ASCII_ONLY it is read as UTF-8, and stdin is left as it
+    was for restart_in_utf8()."""
+    data = sys.stdin.buffer.read()
+    if not ASCII_ONLY:
+        return data.decode(sys.stdin.encoding)
+    with tempfile.TemporaryFile() as again:
+        again.write(data)
+        again.seek(0)
+        os.dup2(again.fileno(), 0)
+    return data.decode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +153,7 @@ def try_forward(addr, request):
         sock.close()
         return None
     try:
-        sock.sendall(request.encode("utf-8") + b"\n")
+        sock.sendall(request.encode("utf-8", "surrogateescape") + b"\n")
         reply = b""
         while b"\n" not in reply and len(reply) < 65536:
             chunk = sock.recv(4096)
@@ -10442,7 +10502,7 @@ def parse_args(args):
             elif arg == "--json":
                 try:
                     if took_value == "-":
-                        data = json.load(sys.stdin)
+                        data = json.loads(read_stdin())
                     else:
                         with open(took_value, "r",
                                   encoding="utf-8") as handle:
@@ -10525,6 +10585,9 @@ def parse_args(args):
 
 
 def main(argv):
+    if ASCII_ONLY and sys.stderr:  # names in messages as they were typed
+        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, "utf-8",
+                                      "surrogateescape", line_buffering=True)
     parsed = parse_args(argv[1:])
     if isinstance(parsed, int):
         return parsed
@@ -10568,6 +10631,9 @@ def main(argv):
 
     if composite is not None:  # write the file and exit: no window
         composite = os.path.abspath(composite)
+        names = [composite, legend or ""] + [spec["path"] for spec in layers]
+        if any(char > "\x7f" for char in "".join(argv[1:] + names)):
+            restart_in_utf8()
         for spec in layers:
             if os.path.exists(composite) \
                     and os.path.samefile(composite, spec["path"]):
@@ -10624,7 +10690,7 @@ def main(argv):
             fields.append("note=%s" % Viewer.escape_meta(note))
         request = "\t".join(fields)
         if layers and layers[0].get("merge") and (
-                len(request.encode("utf-8")) >= 65536 or
+                len(request.encode("utf-8", "surrogateescape")) >= 65536 or
                 any(c in spec["path"] for spec in layers for c in "\t\r\n")):
             sys.stderr.write("%s: cannot forward this capture list; "
                              "use --multi to open a new window\n" % APP)
@@ -10633,6 +10699,7 @@ def main(argv):
             code = try_forward(addr, request)
             if code is not None:
                 return code
+            restart_in_utf8()
             server = try_bind(addr)
             if server is not None:
                 break
@@ -10646,6 +10713,8 @@ def main(argv):
             import atexit
             atexit.register(lambda: os.path.exists(addr) and os.unlink(addr))
 
+    if multi:
+        restart_in_utf8()
     import_gtk()
     Viewer(server, path if levels is None else levels[0]["path"],
            legend, ppu, unit, stack, levels, annos, note, legend_entries,
